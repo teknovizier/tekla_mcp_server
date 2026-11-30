@@ -393,6 +393,8 @@ def _check_element_bounding_box_rebars(
                 name=candidate.name,
                 position=candidate.position,
                 tekla_class=reinforcement_class,
+                # Flags a bar reported only because the containment and starter bar checks could not run
+                issues=[] if points is not None else ["geometry_unreadable"],
             )
         )
     logger.debug("Found %d orphaned rebars for element %s", len(orphaned), element.guid)
@@ -479,7 +481,9 @@ def cut_elements_with_cutters(
                 cutter = cutter.operative_part
             # Only a part can be set as the operative part of a boolean cut
             if isinstance(cutter, TeklaPart):
-                cutters.append(cutter)
+                # A cut part and its operative part resolve to the same cutter, which must cut each target once
+                if all(existing.id != cutter.id for existing in cutters):
+                    cutters.append(cutter)
                 if from_cut_part:
                     cut_part_cutter_ids.add(cutter.id)
             else:
@@ -715,7 +719,8 @@ def check_for_orphans(
                 continue
             orphaned_guids.add(item.guid)
             entry = asdict(item)
-            entry.pop("issues", None)
+            if not entry["issues"]:
+                entry.pop("issues")
             entry["object_guid"] = entry.pop("guid")
             entry["target_guid"] = parent_assembly.guid
             orphaned.append(entry)

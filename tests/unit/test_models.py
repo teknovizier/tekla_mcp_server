@@ -1244,3 +1244,44 @@ class TestLargeNumbers:
     def test_custom_property_too_large_for_a_float_is_rejected(self):
         with pytest.raises(ValueError, match="401 digits is too large"):
             _coerce_custom_property(10**400, "int")
+
+
+class TestFilterValueLimits:
+    """Values Tekla would truncate, overflow or misread are rejected when the condition is built."""
+
+    @pytest.mark.parametrize(
+        "condition,message",
+        [
+            ({"field": "part.class", "op": "Is Equal", "value": 2**31}, "whole number between"),
+            ({"field": "part.class", "op": "Is Equal", "value": -(2**31) - 1}, "whole number between"),
+            ({"field": "part.class", "op": "Is Equal", "value": [1, 2**40]}, "whole number between"),
+            ({"attribute": "COUNT", "op": "Is Equal", "value": 2**31}, "whole number between"),
+            ({"field": "part.class", "op": "Is Equal", "value": "1_000"}, "takes a number"),
+            ({"field": "part.name", "op": "Is Equal", "value": ["A", ""]}, "cannot be empty"),
+            ({"field": "part.name", "op": "Is Equal", "value": ["A", "  "]}, "cannot be empty"),
+            ({"field": "part.name", "op": "Is Equal", "value": ["A", '""']}, "cannot be empty"),
+            ({"field": "part.name", "op": "Is Equal", "value": "A\nB"}, "line breaks"),
+            ({"field": "part.name", "op": "Is Equal", "value": "A\rB"}, "line breaks"),
+            ({"attribute": "DATE", "type": "date", "op": "Is Equal", "value": "2026-01-31T10:00:00+02:00"}, "time zone"),
+            ({"attribute": "DATE", "type": "date", "op": "Is Equal", "value": "2026-01-31T10:00:00Z"}, "time zone"),
+            ({"attribute": "DATE", "type": "date", "op": "Is Equal", "value": "2026-01-31T10:00:00.5"}, "fractional"),
+        ],
+    )
+    def test_rejected(self, condition, message):
+        with pytest.raises(ValidationError, match=message):
+            FilterCondition(**condition)
+
+    @pytest.mark.parametrize(
+        "condition",
+        [
+            {"field": "part.class", "op": "Is Equal", "value": 2**31 - 1},
+            {"field": "part.class", "op": "Is Equal", "value": -(2**31)},
+            {"attribute": "LENGTH", "op": "Greater Than", "value": 1e12},
+            {"field": "part.name", "op": "Is Equal", "value": ""},
+            {"field": "part.name", "op": "Is Equal", "value": "A\tB"},
+            {"field": "part.name", "op": "Is Equal", "value": ["LIGHTWEIGHT BLOCK", "C\tD"]},
+            {"attribute": "DATE", "type": "date", "op": "Is Equal", "value": "2026-01-31T10:00:00"},
+        ],
+    )
+    def test_accepted(self, condition):
+        FilterCondition(**condition)

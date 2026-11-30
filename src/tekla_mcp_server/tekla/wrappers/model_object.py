@@ -549,6 +549,60 @@ class TeklaModelObject:
         """
         return self.model_object.Modify()
 
+    def _write_and_modify(self, values: dict[str, Any]) -> str | None:
+        """
+        Set attributes on the object and save them, restoring them if the save fails.
+
+        A value `Modify()` rejects would otherwise stay on the in-memory object, and every
+        later `Modify()` would send it again, saving it or failing the later writes too.
+
+        Args:
+            values: Tekla attribute names and the values to write. A dotted name such as
+                'Profile.ProfileString' sets an attribute of a nested object
+
+        Returns:
+            None on success, otherwise the reason the write failed
+        """
+        previous: list[tuple[Any, str, Any]] = []
+        try:
+            for path, value in values.items():
+                *owners, attr = path.split(".")
+                target = self.model_object
+                for owner in owners:
+                    target = getattr(target, owner)
+                previous.append((target, attr, getattr(target, attr)))
+                setattr(target, attr, value)
+            if self.modify():
+                return None
+            reason = "Modify() failed"
+        except Exception as e:
+            reason = str(e)
+        for target, attr, value in reversed(previous):
+            try:
+                setattr(target, attr, value)
+            except Exception as e:
+                logger.warning("Could not restore %s on %s after a failed write: %s", attr, self.guid, str(e))
+        return reason
+
+    def _set_phase(self, phase: int) -> str | None:
+        """
+        Set the phase and save it, restoring the previous phase if the save fails.
+
+        Args:
+            phase: Phase number
+
+        Returns:
+            None on success, otherwise the reason the write failed
+        """
+        has_previous, previous = self.model_object.GetPhase()
+        if not self.model_object.SetPhase(Phase(phase)):
+            return "SetPhase returned False"
+        if self.modify():
+            return None
+        if has_previous:
+            self.model_object.SetPhase(previous)
+        return "Modify() failed"
+
     def delete(self) -> bool:
         """
         Deletes the object from the model.
@@ -723,7 +777,7 @@ class TeklaModelObject:
 
     def _set_property(self, prop_name: str, value: str) -> None:
         """
-        Helper to set a property on the model object.
+        Set a property on the model object and save it, restoring it if the save fails.
 
         Args:
             prop_name: Name of the property. Supports dotted paths up to two levels
@@ -732,15 +786,13 @@ class TeklaModelObject:
 
         Raises:
             ValueError: If the property path is too deep.
+            RuntimeError: If Tekla does not save the value.
         """
-        parts = prop_name.split(".")
-        if len(parts) == 1:
-            setattr(self.model_object, parts[0], value)
-        elif len(parts) == 2:
-            setattr(getattr(self.model_object, parts[0]), parts[1], value)
-        else:
+        if prop_name.count(".") > 1:
             raise ValueError(f"Property path too deep: '{prop_name}'")
-        self.modify()
+        reason = self._write_and_modify({prop_name: value})
+        if reason is not None:
+            raise RuntimeError(reason)
 
 
 class TeklaReferenceModelObject(TeklaModelObject):
@@ -1083,33 +1135,28 @@ class TeklaBoltGroup(TeklaModelObject):
             if bolt_type_enum is None:
                 errors.append({"property": "bolt_type", "reason": f"Must be 'site' or 'workshop', got '{bolt_type}'"})
             else:
-                try:
-                    self.model_object.BoltType = bolt_type_enum
-                    if self.modify():
-                        changes["bolt_type"] = 1
-                    else:
-                        errors.append({"property": "bolt_type", "reason": "Modify() failed"})
-                except Exception as e:
-                    errors.append({"property": "bolt_type", "reason": str(e)})
+                reason = self._write_and_modify({"BoltType": bolt_type_enum})
+                if reason is None:
+                    changes["bolt_type"] = 1
+                else:
+                    errors.append({"property": "bolt_type", "reason": reason})
 
         # Standard and size form one catalog entry, so they are validated and written together
         if bolt_standard is not None or bolt_size is not None:
             keys = [key for key, value in (("bolt_standard", bolt_standard), ("bolt_size", bolt_size)) if value is not None]
             standard = bolt_standard if bolt_standard is not None else self.bolt_standard
             size = bolt_size if bolt_size is not None else self.bolt_size
-            reason = find_bolt_catalog_error(standard, size, bolt_catalog) if bolt_catalog else None
+            # Tekla accepts any size on `Modify()`, so a size is checked even when no catalog is available
+            if bolt_size is not None and not (math.isfinite(bolt_size) and bolt_size > 0):
+                reason = f"Must be a finite number > 0, got {bolt_size}"
+            else:
+                reason = find_bolt_catalog_error(standard, size, bolt_catalog) if bolt_catalog else None
             if reason is None:
-                try:
-                    self.model_object.BoltStandard = standard
-                    self.model_object.BoltSize = float(size)
-                    if self.modify():
-                        for key in keys:
-                            changes[key] = 1
-                    else:
-                        reason = "Modify() failed"
-                except Exception as e:
-                    reason = str(e)
-            if reason is not None:
+                reason = self._write_and_modify({"BoltStandard": standard, "BoltSize": float(size)})
+            if reason is None:
+                for key in keys:
+                    changes[key] = 1
+            else:
                 errors.extend({"property": key, "reason": reason} for key in keys)
 
         for key, attr, value, minimum in (
@@ -1122,24 +1169,21 @@ class TeklaBoltGroup(TeklaModelObject):
             if not math.isfinite(value) or value < minimum:
                 errors.append({"property": key, "reason": f"Must be a finite number >= {minimum}, got {value}"})
                 continue
-            try:
-                setattr(self.model_object, attr, float(value))
-                if self.modify():
-                    changes[key] = 1
-                else:
-                    errors.append({"property": key, "reason": "Modify() failed"})
-            except Exception as e:
-                errors.append({"property": key, "reason": str(e)})
+            reason = self._write_and_modify({attr: float(value)})
+            if reason is None:
+                changes[key] = 1
+            else:
+                errors.append({"property": key, "reason": reason})
 
         if phase is not None:
             try:
-                if self.model_object.SetPhase(Phase(phase)):
-                    self.modify()
-                    changes["phase"] = 1
-                else:
-                    errors.append({"property": "phase", "reason": "SetPhase returned False"})
+                reason = self._set_phase(phase)
             except Exception as e:
-                errors.append({"property": "phase", "reason": str(e)})
+                reason = str(e)
+            if reason is None:
+                changes["phase"] = 1
+            else:
+                errors.append({"property": "phase", "reason": reason})
 
         if user_properties:
             for key, value in user_properties.items():
@@ -1351,26 +1395,21 @@ class TeklaWeld(TeklaModelObject):
 
         for key, attr, value, reason in writes:
             if reason is None:
-                try:
-                    setattr(self.model_object, attr, value)
-                    if self.modify():
-                        changes[key] = 1
-                    else:
-                        reason = "Modify() failed"
-                except Exception as e:
-                    reason = str(e)
-            if reason is not None:
+                reason = self._write_and_modify({attr: value})
+            if reason is None:
+                changes[key] = 1
+            else:
                 errors.append({"property": key, "reason": reason})
 
         if phase is not None:
             try:
-                if self.model_object.SetPhase(Phase(phase)):
-                    self.modify()
-                    changes["phase"] = 1
-                else:
-                    errors.append({"property": "phase", "reason": "SetPhase returned False"})
+                reason = self._set_phase(phase)
             except Exception as e:
-                errors.append({"property": "phase", "reason": str(e)})
+                reason = str(e)
+            if reason is None:
+                changes["phase"] = 1
+            else:
+                errors.append({"property": "phase", "reason": reason})
 
         if user_properties:
             for key, value in user_properties.items():
@@ -1422,9 +1461,9 @@ class TeklaAssembly(TeklaModelObject):
     @assembly_number.setter
     def assembly_number(self, value: NumberingSeries) -> None:
         """Sets the assembly numbering series."""
-        self.model_object.AssemblyNumber.Prefix = value.prefix
-        self.model_object.AssemblyNumber.StartNumber = value.start_number
-        self.modify()
+        reason = self._write_and_modify({"AssemblyNumber.Prefix": value.prefix, "AssemblyNumber.StartNumber": value.start_number})
+        if reason is not None:
+            raise RuntimeError(reason)
 
     @property
     def main_part(self) -> TeklaModelObject:
@@ -1693,30 +1732,28 @@ class TeklaAssembly(TeklaModelObject):
                 errors.append({"property": "name", "reason": str(e)})
 
         if assembly_prefix is not None:
-            try:
-                self.model_object.AssemblyNumber.Prefix = assembly_prefix
-                self.modify()
+            reason = self._write_and_modify({"AssemblyNumber.Prefix": assembly_prefix})
+            if reason is None:
                 changes["assembly_prefix"] = 1
-            except Exception as e:
-                errors.append({"property": "assembly_prefix", "reason": str(e)})
+            else:
+                errors.append({"property": "assembly_prefix", "reason": reason})
 
         if assembly_start_number is not None:
-            try:
-                self.model_object.AssemblyNumber.StartNumber = assembly_start_number
-                self.modify()
+            reason = self._write_and_modify({"AssemblyNumber.StartNumber": assembly_start_number})
+            if reason is None:
                 changes["assembly_start_number"] = 1
-            except Exception as e:
-                errors.append({"property": "assembly_start_number", "reason": str(e)})
+            else:
+                errors.append({"property": "assembly_start_number", "reason": reason})
 
         if phase is not None:
             try:
-                if self.model_object.SetPhase(Phase(phase)):
-                    self.modify()
-                    changes["phase"] = 1
-                else:
-                    errors.append({"property": "phase", "reason": "SetPhase returned False"})
+                reason = self._set_phase(phase)
             except Exception as e:
-                errors.append({"property": "phase", "reason": str(e)})
+                reason = str(e)
+            if reason is None:
+                changes["phase"] = 1
+            else:
+                errors.append({"property": "phase", "reason": reason})
 
         if user_properties:
             for key, value in user_properties.items():
@@ -1841,9 +1878,9 @@ class TeklaPart(TeklaModelObject, SolidGeometryMixin):
     @part_number.setter
     def part_number(self, value: NumberingSeries) -> None:
         """Sets the part numbering series."""
-        self.model_object.PartNumber.Prefix = value.prefix
-        self.model_object.PartNumber.StartNumber = value.start_number
-        self.modify()
+        reason = self._write_and_modify({"PartNumber.Prefix": value.prefix, "PartNumber.StartNumber": value.start_number})
+        if reason is not None:
+            raise RuntimeError(reason)
 
     @property
     def assembly_number(self) -> NumberingSeries:
@@ -1856,9 +1893,9 @@ class TeklaPart(TeklaModelObject, SolidGeometryMixin):
     @assembly_number.setter
     def assembly_number(self, value: NumberingSeries) -> None:
         """Sets the assembly numbering series."""
-        self.model_object.AssemblyNumber.Prefix = value.prefix
-        self.model_object.AssemblyNumber.StartNumber = value.start_number
-        self.modify()
+        reason = self._write_and_modify({"AssemblyNumber.Prefix": value.prefix, "AssemblyNumber.StartNumber": value.start_number})
+        if reason is not None:
+            raise RuntimeError(reason)
 
     @property
     def weight(self) -> tuple[float, float]:
@@ -2114,46 +2151,42 @@ class TeklaPart(TeklaModelObject, SolidGeometryMixin):
                 errors.append({"property": "finish", "reason": str(e)})
 
         if part_prefix is not None:
-            try:
-                self.model_object.PartNumber.Prefix = part_prefix
-                self.modify()
+            reason = self._write_and_modify({"PartNumber.Prefix": part_prefix})
+            if reason is None:
                 changes["part_prefix"] = 1
-            except Exception as e:
-                errors.append({"property": "part_prefix", "reason": str(e)})
+            else:
+                errors.append({"property": "part_prefix", "reason": reason})
 
         if part_start_number is not None:
-            try:
-                self.model_object.PartNumber.StartNumber = part_start_number
-                self.modify()
+            reason = self._write_and_modify({"PartNumber.StartNumber": part_start_number})
+            if reason is None:
                 changes["part_start_number"] = 1
-            except Exception as e:
-                errors.append({"property": "part_start_number", "reason": str(e)})
+            else:
+                errors.append({"property": "part_start_number", "reason": reason})
 
         if assembly_prefix is not None:
-            try:
-                self.model_object.AssemblyNumber.Prefix = assembly_prefix
-                self.modify()
+            reason = self._write_and_modify({"AssemblyNumber.Prefix": assembly_prefix})
+            if reason is None:
                 changes["assembly_prefix"] = 1
-            except Exception as e:
-                errors.append({"property": "assembly_prefix", "reason": str(e)})
+            else:
+                errors.append({"property": "assembly_prefix", "reason": reason})
 
         if assembly_start_number is not None:
-            try:
-                self.model_object.AssemblyNumber.StartNumber = assembly_start_number
-                self.modify()
+            reason = self._write_and_modify({"AssemblyNumber.StartNumber": assembly_start_number})
+            if reason is None:
                 changes["assembly_start_number"] = 1
-            except Exception as e:
-                errors.append({"property": "assembly_start_number", "reason": str(e)})
+            else:
+                errors.append({"property": "assembly_start_number", "reason": reason})
 
         if phase is not None:
             try:
-                if self.model_object.SetPhase(Phase(phase)):
-                    self.modify()
-                    changes["phase"] = 1
-                else:
-                    errors.append({"property": "phase", "reason": "SetPhase returned False"})
+                reason = self._set_phase(phase)
             except Exception as e:
-                errors.append({"property": "phase", "reason": str(e)})
+                reason = str(e)
+            if reason is None:
+                changes["phase"] = 1
+            else:
+                errors.append({"property": "phase", "reason": reason})
 
         if user_properties:
             for key, value in user_properties.items():
@@ -2192,7 +2225,7 @@ class TeklaPart(TeklaModelObject, SolidGeometryMixin):
 
     def finalize_placement(self, part_number, assembly_number):
         """
-        Insert the part and apply its numbering series.
+        Apply the numbering series and insert the part.
 
         Args:
             part_number: Part numbering series
@@ -2201,11 +2234,15 @@ class TeklaPart(TeklaModelObject, SolidGeometryMixin):
         Returns:
             This part, or None if the insert failed
         """
+        # Numbering set before the insert is saved with it. Set after, it needs a separate `Modify()`,
+        # and a failed one would leave a placed part without its numbering while reporting success
+        if assembly_number:
+            self.model_object.AssemblyNumber.Prefix = assembly_number.prefix
+            self.model_object.AssemblyNumber.StartNumber = assembly_number.start_number
+        if part_number:
+            self.model_object.PartNumber.Prefix = part_number.prefix
+            self.model_object.PartNumber.StartNumber = part_number.start_number
         if self.model_object.Insert():
-            if assembly_number:
-                self.assembly_number = assembly_number
-            if part_number:
-                self.part_number = part_number
             return self
         return None
 

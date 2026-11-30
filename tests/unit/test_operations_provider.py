@@ -201,3 +201,68 @@ class TestContainsAnyPointOnError:
         holder = MagicMock()
         holder._cached_solid.return_value = None
         assert operations_module.SolidGeometryMixin.contains_any_point(holder, np.zeros((1, 3))) is True
+
+
+def test_cut_part_and_its_operative_part_cut_once():
+    """A cut part's GUID and its operative part's GUID name the same cutter, which must cut each target once."""
+    operative = _part(operations_module.TeklaPart, 5, "operative-guid")
+    cut_part = _part(operations_module.TeklaBooleanPart, 6, "cut-guid")
+    cut_part.operative_part = operative
+    target = _part(operations_module.TeklaPart, 1, "target")
+    target.add_cut.return_value = True
+
+    result = TestCutDeletesOnlyOwnCutters()._cut({"cut-guid": cut_part, "operative-guid": operative}, target)
+
+    target.add_cut.assert_called_once()
+    operative.delete.assert_not_called()
+    assert (result["performed_cuts_count"], result["kept_cut_part_guids"]) == (1, ["operative-guid"])
+
+
+class TestOrphanRebarGeometryUnreadable:
+    """A bar reported only because its geometry could not be read is flagged, so the result shows the check did not run."""
+
+    def _rebar(self, points: object) -> MagicMock:
+        rebar = _part(operations_module.TeklaReinforcement, 3, "R")
+        rebar.name, rebar.position = "BAR", "R1"
+        rebar.tekla_class = next(iter(operations_module.REINFORCEMENT_CLASSES))
+        if isinstance(points, Exception):
+            rebar.get_sample_points.side_effect = points
+        else:
+            rebar.get_sample_points.return_value = points
+        # A plain mock is no `SolidGeometryMixin`, so the starter bar check is skipped
+        rebar.father = MagicMock()
+        return rebar
+
+    def _check(self, rebar: MagicMock) -> list:
+        element = MagicMock()
+        element.get_top_level_parts.return_value = [MagicMock()]
+        with patch.object(operations_module, "get_objects_in_bounding_box", return_value=[rebar]), patch.object(operations_module, "_is_inside_any_part", return_value=True):
+            orphans, _ = operations_module._check_element_bounding_box_rebars(element, set(), 20.0)
+        return orphans
+
+    def test_unreadable_geometry_is_flagged(self):
+        (orphan,) = self._check(self._rebar(RuntimeError("no geometry")))
+        assert orphan.issues == ["geometry_unreadable"]
+
+    def test_readable_geometry_is_not_flagged(self):
+        (orphan,) = self._check(self._rebar(np.zeros((2, 3))))
+        assert orphan.issues == []
+
+    def test_tool_output_lists_issues_only_when_set(self):
+        assembly = _part(operations_module.TeklaAssembly, 10, "A")
+        assembly.get_top_level_assembly.return_value = assembly
+        found = [
+            operations_module.CheckResult(guid="R1", name="BAR", position="1", tekla_class=1, issues=["geometry_unreadable"]),
+            operations_module.CheckResult(guid="R2", name="BAR", position="2", tekla_class=1),
+        ]
+        with (
+            patch.object(operations_module, "TeklaModel"),
+            patch.object(operations_module, "wrap_model_objects", return_value=[assembly]),
+            patch.object(operations_module, "global_work_plane"),
+            patch.object(operations_module, "_get_reinforcement_ids", return_value=set()),
+            patch.object(operations_module, "_check_element_bounding_box_rebars", return_value=(found, {1, 2})),
+        ):
+            result = operations_module.check_for_orphans(mode="rebars").structured_content
+        by_guid = {orphan["object_guid"]: orphan for orphan in result["orphaned"]}
+        assert by_guid["R1"]["issues"] == ["geometry_unreadable"]
+        assert "issues" not in by_guid["R2"]

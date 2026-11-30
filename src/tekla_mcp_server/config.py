@@ -542,9 +542,16 @@ def get_tolerance(name: str, default: float, group: str = "model") -> float:
         Tolerance value in mm (or unitless for factor)
 
     Raises:
-        ValueError: If the configured value is not a finite, non-negative number
+        ValueError: If the `tolerances` section or its group is not an object, or the
+            configured value is not a finite, non-negative number
     """
-    group_tolerances = _load_settings().get("tolerances", {}).get(group, {})
+    # A missing section or group falls back to the defaults, a malformed one is a config error
+    tolerances = _load_settings().get("tolerances", {})
+    if not isinstance(tolerances, dict):
+        raise ValueError(f"Invalid 'tolerances' in settings.json: {tolerances!r}. Expected an object with 'model' and 'drawings' groups.")
+    group_tolerances = tolerances.get(group, {})
+    if not isinstance(group_tolerances, dict):
+        raise ValueError(f"Invalid 'tolerances.{group}' in settings.json: {group_tolerances!r}. Expected an object of tolerance names and values.")
     value = group_tolerances.get(name, default)
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
         raise ValueError(f"Invalid tolerance '{group}.{name}' in settings.json: {value!r}. Expected a finite number >= 0.")

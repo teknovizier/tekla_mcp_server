@@ -10,6 +10,7 @@ import os
 from unittest.mock import MagicMock, patch
 
 import pytest
+from fastmcp.tools import ToolResult
 
 if os.getenv("CI") == "true":
     pytest.skip("Skipping all tests (Tekla not available in CI)", allow_module_level=True)
@@ -134,3 +135,86 @@ def test_get_components_lists_custom_parts():
     assert result["total_elements"] == 1
     assert result["elements"][0]["guid"] == "CUSTOM"
     assert [c["name"] for c in result["elements"][0]["components"]] == ["Unconfigured"]
+
+
+@pytest.mark.parametrize("tool", ["remove_components", "explode_components"])
+def test_blank_component_names_are_rejected(tool):
+    with patch.object(cp, "TeklaModel") as model_class:
+        result = getattr(cp, tool)(component_names=[" ", ""]).structured_content
+    assert result["status"] == "error" and "non-blank" in result["message"]
+    model_class.assert_not_called()
+
+
+def test_remove_continues_after_a_delete_raises():
+    raising = _component("Lifting Anchor", "a")
+    raising.Delete.side_effect = RuntimeError("locked")
+    host = _host(1, [raising, _component("Lifting Anchor", "b")])
+    with patch.object(cp, "Part", FakePart), patch.object(cp, "TeklaModel") as model_class, patch.object(cp.HandlerRegistry, "get", return_value=None):
+        model = model_class.return_value
+        model.get_selected_objects.return_value = [host]
+        model.commit_changes.return_value = True
+        model.model.SelectModelObject.side_effect = lambda identifier: object() if identifier.GUID == "a" else None
+        result = cp.remove_components(component_names=["Lifting Anchor"]).structured_content
+    assert (result["status"], result["removed"], result["failed_count"]) == ("partial", {"Lifting Anchor": 1}, 1)
+    model.commit_changes.assert_called_once()
+
+
+class TestExplodeSelection:
+    """The explode macro acts on the current selection, so it must not run when the components were not selected."""
+
+    def _explode(self, selected: bool) -> tuple[dict, MagicMock, MagicMock, list]:
+        hosts = [_host(1, [_component("Lifting Anchor", "a")])]
+        with (
+            patch.object(cp, "Part", FakePart),
+            patch.object(cp, "TeklaModel") as model_class,
+            patch.object(cp, "ensure_macro_installed"),
+            patch.object(cp, "run_macro", return_value=ToolResult(structured_content={"status": "success"})) as run_macro,
+            patch.object(cp, "wait_for_macro"),
+        ):
+            model = model_class.return_value
+            model.get_selected_objects.return_value = hosts
+            model.commit_changes.return_value = True
+            model.model.SelectModelObject.return_value = None
+            model_class.select_objects.side_effect = [selected, True]
+            result = cp.explode_components(component_names=["Lifting Anchor"]).structured_content
+        return result, run_macro, model_class.select_objects, hosts
+
+    def test_failed_selection_stops_before_the_macro(self):
+        result, run_macro, select_objects, hosts = self._explode(selected=False)
+        assert result["status"] == "error" and "Could not select" in result["message"]
+        run_macro.assert_not_called()
+        # The original selection is restored even so
+        assert select_objects.call_args_list[-1].args[0] == hosts
+
+    def test_successful_selection_runs_the_macro(self):
+        result, run_macro, _, _ = self._explode(selected=True)
+        assert (result["status"], result["exploded"]) == ("success", {"Lifting Anchor": 1})
+        run_macro.assert_called_once()
+
+
+class TestPutComponentsCatalogCheck:
+    """A name that is not configured must be in Tekla's catalog, as a failed insert of an unknown one still leaves its input point."""
+
+    def _put(self, name: str, catalog_name: str | None) -> tuple[dict, MagicMock, MagicMock]:
+        with (
+            patch.object(cp, "find_catalog_component", return_value=catalog_name) as find,
+            patch.object(cp, "_manage_components_on_selected_objects", return_value=ToolResult(structured_content={"status": "success"})) as manage,
+        ):
+            result = cp.put_components(component_name=name).structured_content
+        return result, find, manage
+
+    def test_unknown_name_is_rejected_before_touching_the_model(self):
+        result, _, manage = self._put("NonExistentComponent", None)
+        assert result["status"] == "error" and "component catalog" in result["message"]
+        manage.assert_not_called()
+
+    def test_catalog_component_is_inserted_with_the_catalog_spelling(self):
+        result, find, manage = self._put("wall_top_joint", "WALL_TOP_JOINT")
+        assert result["status"] == "success"
+        find.assert_called_once_with("wall_top_joint")
+        assert manage.call_args.args[1].name == "WALL_TOP_JOINT"
+
+    def test_configured_component_skips_the_catalog(self):
+        _, find, manage = self._put("MeshBars", None)
+        find.assert_not_called()
+        manage.assert_called_once()

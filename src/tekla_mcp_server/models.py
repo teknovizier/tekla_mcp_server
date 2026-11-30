@@ -18,6 +18,8 @@ from tekla_mcp_server.filter_fields import CATEGORIES, CATEGORY_OBJECT_TYPES, FI
 
 TYPE_MAP = {"str": str, "int": int, "float": float}
 TYPE_DEFAULTS = {"str": str(), "int": int(), "float": float()}
+# Range of .NET Int32, the type whole numbers take at the Tekla boundary
+INT32_MIN, INT32_MAX = -(2**31), 2**31 - 1
 
 
 def _coerce_custom_property(value: Any, expected_type: str) -> Any:
@@ -460,6 +462,9 @@ def _coerce_filter_value(value: Any, kind: str, name: str) -> str | int | float 
         raise ValueError(f"'{name}' does not take true or false, got {value!r}")
     if kind == "numeric":
         if isinstance(value, str):
+            # Python reads '1_000' as 1000, which is not a number a caller would mean
+            if "_" in value:
+                raise ValueError(f"'{name}' takes a number, got {value!r}")
             try:
                 value = float(value.strip()) if any(c in value for c in ".eE") else int(value.strip())
             except ValueError as e:
@@ -470,12 +475,18 @@ def _coerce_filter_value(value: Any, kind: str, name: str) -> str | int | float 
             raise ValueError(f"'{name}' takes a number, got one with {len(str(abs(value)))} digits") from e
         if not finite:
             raise ValueError(f"'{name}' takes a finite number, got {value!r}")
+        # Whole numbers go to Tekla as .NET Int32, which a larger value would overflow
+        if isinstance(value, int) and not INT32_MIN <= value <= INT32_MAX:
+            raise ValueError(f"'{name}' takes a whole number between {INT32_MIN} and {INT32_MAX}, got {value!r}")
         return value
     if kind == "date":
         try:
-            datetime.fromisoformat(str(value))
+            moment = datetime.fromisoformat(str(value))
         except ValueError as e:
             raise ValueError(f"'{name}' takes an ISO date such as '2026-01-31', got {value!r}") from e
+        # Tekla compares whole seconds in local time, so an offset or a fraction would be dropped silently
+        if moment.tzinfo is not None or moment.microsecond:
+            raise ValueError(f"'{name}' takes a date and time without a time zone offset or fractional seconds, got {value!r}")
         return str(value)
     return str(value)
 
@@ -571,6 +582,13 @@ class FilterCondition(BaseModel):
                 inner = text[1:-1] if len(text) >= 2 and text[0] == text[-1] == '"' else text
                 if '"' in inner:
                     raise ValueError(f"Invalid value {value!r} for '{name}'. A filter value cannot contain a double quote, use the wildcard '?' in its place")
+                # Filters are saved as line based files, so a line break or other control character would corrupt them.
+                # A tab is whitespace like a space and is quoted the same way
+                if any(ord(c) < 32 and c != "\t" for c in text):
+                    raise ValueError(f"Invalid value {value!r} for '{name}'. A filter value cannot contain line breaks or other control characters")
+                # List items are joined by spaces, so an empty item would vanish from the alternatives
+                if isinstance(self.value, list) and not inner.strip():
+                    raise ValueError(f"Invalid value {value!r} for '{name}'. A list item cannot be empty, match empty values with a separate condition")
         self.value = converted if isinstance(self.value, list) else converted[0]
         return self
 

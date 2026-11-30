@@ -382,7 +382,13 @@ class LiftingAnchorsHandler:
                 raise ValueError(f"Could not wrap target object for boolean cut (ID: {selected_object.Identifier.ID}).")
             if cutter_object is None:
                 raise ValueError(f"Could not wrap cutting part for boolean cut (ID: {cutting_part.Identifier.ID}).")
-            return target_object.add_cut(cutter_object, True)
+            if target_object.add_cut(cutter_object, True):
+                return True
+            # `add_cut` deletes the cutter only after a cut that removed volume, so a failed or
+            # ineffective cut (e.g. a recess that already exists) would leave the beam in the model
+            if not cutting_part.Delete():
+                logger.warning("Recess cutter %s could not be removed after a failed cut", cutting_part.Identifier.GUID)
+            return False
         logger.warning("Failed to insert boolean cut part")
         return False
 

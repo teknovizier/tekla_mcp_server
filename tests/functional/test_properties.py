@@ -1289,3 +1289,116 @@ def test_get_elements_bounding_boxes_multiple(model_objects):
         assert e["min"]["z"] <= e["max"]["z"]
 
     assert len({e["guid"] for e in elements}) == 2
+
+
+# Bolts, welds and cached geometry
+from tekla_mcp_server.models import BeamInput
+from tekla_mcp_server.providers.modeling_provider import move_elements, place_beams
+from tekla_mcp_server.tekla.loader import BaseWeld, BoltArray, BoltGroup, CatalogHandler, Point, Weld
+
+
+@pytest.fixture(scope="module")
+def bolt_weld_scene():
+    """Two beams at x 50-52 m joined by one bolt group and one weld. Deleting the beams deletes both."""
+    beams = [
+        BeamInput(start_point=PointInput(x=50000, y=y, z=0), end_point=PointInput(x=52000, y=y, z=0), profile="HEA200", material="S235JR", tekla_class=3, name=f"MCP_TEST_BOLT_WELD_{i}")
+        for i, y in enumerate((0, 190))
+    ]
+    model = TeklaModel()
+    first, second = (model.get_object_by_guid(r["guid"]) for r in place_beams(beams=beams).structured_content["results"])
+    items = CatalogHandler().GetBoltItems()
+    assert items.MoveNext(), "The bolt catalog is empty"
+    bolt = BoltArray()
+    bolt.PartToBoltTo, bolt.PartToBeBolted = first, second
+    bolt.FirstPosition, bolt.SecondPosition = Point(51000, -100, 100), Point(51000, 300, 100)
+    bolt.BoltStandard, bolt.BoltSize = items.Current.Standard, items.Current.Size
+    bolt.BoltType = BoltGroup.BoltTypeEnum.BOLT_TYPE_SITE
+    bolt.AddBoltDistX(0)
+    bolt.AddBoltDistY(0)
+    assert bolt.Insert(), "Bolt group was not inserted"
+    weld = Weld()
+    weld.MainObject, weld.SecondaryObject = first, second
+    weld.TypeAbove, weld.SizeAbove = BaseWeld.WeldTypeEnum.WELD_TYPE_FILLET, 6
+    assert weld.Insert(), "Weld was not inserted"
+    model.commit_changes()
+    yield {"first": first, "second": second, "bolt": bolt, "weld": weld, "size": float(items.Current.Size)}
+    for beam in (first, second):
+        beam.Delete()
+    model.commit_changes()
+
+
+def _only(result: dict, group: str) -> dict:
+    """Return the single row of `group` in a flat `get_elements_properties` result."""
+    rows = result[group]
+    assert len(rows) == 1, result
+    return rows[0]
+
+
+def test_bolt_properties_are_read(bolt_weld_scene):
+    TeklaModel.select_objects([bolt_weld_scene["bolt"]])
+    row = _only(get_elements_properties().structured_content, "bolts")
+    assert (row["bolt_size"], row["bolt_type"], row["bolt_count"]) == (bolt_weld_scene["size"], "site", 1)
+
+
+def test_bolt_properties_are_written(bolt_weld_scene):
+    TeklaModel.select_objects([bolt_weld_scene["bolt"]])
+    result = set_elements_properties(bolt_tolerance=2.5, bolt_cut_length=80, bolt_type="workshop", phase=1).structured_content
+    assert (result["status"], result["property_errors"]) == ("success", [])
+    TeklaModel.select_objects([bolt_weld_scene["bolt"]])
+    row = _only(get_elements_properties().structured_content, "bolts")
+    assert (row["bolt_tolerance"], row["bolt_cut_length"], row["bolt_type"]) == (2.5, 80.0, "workshop")
+
+
+def test_off_catalog_bolt_size_is_rejected_and_the_rest_saved(bolt_weld_scene):
+    TeklaModel.select_objects([bolt_weld_scene["bolt"]])
+    result = set_elements_properties(bolt_size=777.0, bolt_tolerance=3.0).structured_content
+    assert [e["property"] for element in result["property_errors"] for e in element["errors"]] == ["bolt_size"]
+    TeklaModel.select_objects([bolt_weld_scene["bolt"]])
+    row = _only(get_elements_properties().structured_content, "bolts")
+    assert (row["bolt_size"], row["bolt_tolerance"]) == (bolt_weld_scene["size"], 3.0)
+
+
+def test_part_parameter_on_a_bolt_is_listed_as_ignored(bolt_weld_scene):
+    TeklaModel.select_objects([bolt_weld_scene["bolt"]])
+    result = set_elements_properties(name="MCP_TEST_IGNORED", bolt_tolerance=2.0).structured_content
+    assert "name" in result["ignored_parameters"]
+
+
+def test_weld_properties_are_written_and_read(bolt_weld_scene):
+    TeklaModel.select_objects([bolt_weld_scene["weld"]])
+    result = set_elements_properties(weld_size_above=8, weld_length_above=500, weld_workshop_site="site", weld_edge_around="around", phase=1).structured_content
+    assert (result["status"], result["property_errors"]) == ("success", [])
+    TeklaModel.select_objects([bolt_weld_scene["weld"]])
+    row = _only(get_elements_properties().structured_content, "welds")
+    assert (row["weld_size_above"], row["weld_length_above"], row["weld_workshop_site"], row["weld_edge_around"]) == (8.0, 500.0, "site", "around")
+
+
+def test_unknown_weld_type_is_rejected_and_the_rest_saved(bolt_weld_scene):
+    TeklaModel.select_objects([bolt_weld_scene["weld"]])
+    result = set_elements_properties(weld_type_above="zigzag", weld_size_above=7).structured_content
+    assert [e["property"] for element in result["property_errors"] for e in element["errors"]] == ["weld_type_above"]
+    TeklaModel.select_objects([bolt_weld_scene["weld"]])
+    row = _only(get_elements_properties().structured_content, "welds")
+    assert (row["weld_type_above"], row["weld_size_above"]) == ("fillet", 7.0)
+
+
+@pytest.mark.parametrize("key", ["bolt", "weld"])
+def test_compact_rows_for_bolts_and_welds(bolt_weld_scene, key):
+    TeklaModel.select_objects([bolt_weld_scene[key]])
+    result = get_elements_properties(mode="compact").structured_content
+    assert result["status"] == "success", result
+    assert result["processed_count"] == 1
+
+
+def test_bounding_box_follows_a_moved_part(bolt_weld_scene):
+    """Cached geometry must not survive a move: the box is read again at the new position."""
+    beam = bolt_weld_scene["first"]
+    TeklaModel.select_objects([beam])
+    before = get_elements_bounding_boxes().structured_content["elements"][0]
+    TeklaModel.select_objects([beam])
+    assert move_elements(dx=300).structured_content["success"] is True
+    TeklaModel.select_objects([beam])
+    after = get_elements_bounding_boxes().structured_content["elements"][0]
+    assert after["min"]["x"] == pytest.approx(before["min"]["x"] + 300, abs=1.0)
+    TeklaModel.select_objects([beam])
+    move_elements(dx=-300)

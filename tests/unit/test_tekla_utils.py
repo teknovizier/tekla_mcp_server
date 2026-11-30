@@ -200,3 +200,66 @@ def test_require_selection_filter_finds_a_filter_saved_after_the_first_scan(tmp_
         require_selection_filter("NEW")
         with pytest.raises(ValueError, match="MISSING"):
             require_selection_filter("MISSING")
+
+
+class TestOrientedBoxMissingGlobalSolid:
+    """A part whose second solid read fails still gets the box from its own coordinate system."""
+
+    def _part(self, solids: list[Any]) -> MagicMock:
+        part = MagicMock()
+        cs = part.model_object.GetCoordinateSystem.return_value
+        for axis, (x, y, z) in (("Origin", (0, 0, 0)), ("AxisX", (1, 0, 0)), ("AxisY", (0, 1, 0))):
+            vector = getattr(cs, axis)
+            vector.X, vector.Y, vector.Z = x, y, z
+        part.get_solid.side_effect = solids
+        return part
+
+    def _solid(self, maximum: tuple[float, float, float]) -> MagicMock:
+        solid = MagicMock()
+        solid.MinimumPoint.X = solid.MinimumPoint.Y = solid.MinimumPoint.Z = 0.0
+        solid.MaximumPoint.X, solid.MaximumPoint.Y, solid.MaximumPoint.Z = maximum
+        return solid
+
+    def test_falls_back_to_the_own_box(self):
+        handler = MagicMock()
+        with patch.object(tekla_utils, "TransformationPlane"):
+            box = tekla_utils.get_oriented_box(self._part([self._solid((100.0, 200.0, 300.0)), None]), handler)
+        assert box is not None
+        assert list(box.half) == [50.0, 100.0, 150.0]
+        # The global plane is set again after reading the part's own solid
+        assert handler.SetCurrentTransformationPlane.call_count == 2
+
+    def test_no_own_solid_gives_none(self):
+        with patch.object(tekla_utils, "TransformationPlane"):
+            assert tekla_utils.get_oriented_box(self._part([None]), MagicMock()) is None
+
+
+class TestFindCatalogComponent:
+    """Components are looked up in Tekla's catalog by name in any case, and the catalog's spelling is returned."""
+
+    def _catalog(self, names: list[str], connected: bool = True) -> MagicMock:
+        items = iter(MagicMock(Name=name) for name in names)
+        enumerator = MagicMock()
+
+        def move_next() -> bool:
+            enumerator.Current = next(items, None)
+            return enumerator.Current is not None
+
+        enumerator.MoveNext.side_effect = move_next
+        catalog = MagicMock()
+        catalog.GetConnectionStatus.return_value = connected
+        catalog.GetComponentItems.return_value = enumerator
+        return catalog
+
+    def test_name_in_any_case_returns_the_catalog_spelling(self):
+        with patch.object(tekla_utils, "CatalogHandler", return_value=self._catalog(["MeshBars", "WALL_TOP_JOINT"])):
+            assert tekla_utils.find_catalog_component(" wall_top_joint ") == "WALL_TOP_JOINT"
+
+    def test_missing_name_returns_none(self):
+        with patch.object(tekla_utils, "CatalogHandler", return_value=self._catalog(["MeshBars"])):
+            assert tekla_utils.find_catalog_component("NonExistentComponent") is None
+
+    def test_unavailable_catalog_raises(self):
+        with patch.object(tekla_utils, "CatalogHandler", return_value=self._catalog([], connected=False)):
+            with pytest.raises(ConnectionError, match="component catalog is unavailable"):
+                tekla_utils.find_catalog_component("MeshBars")

@@ -99,6 +99,7 @@ class TestSetElementsPropertiesFailures:
     def test_unsupported_objects_are_skipped_and_reported(self, model):
         part = _obj(TeklaPart, "P", set_properties=MagicMock(return_value={**NO_CHANGES, "name": 1}))
         rebar = _obj(TeklaReinforcement, "R")
+        rebar.Identifier = MagicMock(**{"GUID.ToString.return_value": "R"})
 
         result = _run(pp.set_elements_properties, [part, rebar], name="X")
 
@@ -394,3 +395,75 @@ class TestCopyPropertiesFromIfcCommits:
             result = _run(pp.copy_properties_from_ifc, self._ifc_and_part(), user_properties={"IfcName": "COMMENT"})
 
         assert (result["status"], result["commit_success"]) == ("error", False)
+
+
+def test_objects_without_a_wrapper_are_skipped_not_dropped(model):
+    """`set_elements_properties` lists objects it cannot wrap, e.g. components, instead of dropping them silently."""
+    raw_part, component = MagicMock(), MagicMock()
+    component.Identifier.GUID.ToString.return_value = "COMP"
+    part = _obj(TeklaPart, "P", set_properties=MagicMock(return_value={**NO_CHANGES, "name": 1}))
+    selection = MagicMock()
+    selection.GetSize.return_value = 2
+    selection.__iter__.side_effect = lambda: iter([raw_part, component])
+    model.get_selected_objects.return_value = selection
+
+    with patch.object(pp, "wrap_model_object", side_effect=lambda raw: part if raw is raw_part else None):
+        result = pp.set_elements_properties(name="X").structured_content
+
+    assert result["processed_count"] == 1
+    assert result["skipped_objects"] == [{"guid": "COMP", "type": type(component).__name__}]
+
+
+class _FakeFitting:
+    """Stand-in for `Fitting`: pythonnet checks `isinstance` against the CLR type, which a plain mock cannot pass."""
+
+    def __init__(self, guid: str, plane: Any):
+        self.Identifier = MagicMock(**{"GUID.ToString.return_value": guid})
+        self.Plane = plane
+
+
+class _CutPart:
+    """Part whose `name` read fails, like a part whose report property Tekla cannot return."""
+
+    def __init__(self, guid: str):
+        self.guid = guid
+        self.model_object = MagicMock()
+        self.position, self.profile, self.material = "W1", "200*200", "C30/37"
+
+    @property
+    def name(self) -> str:
+        raise RuntimeError("name unreadable")
+
+
+class TestCutPartsReadFailures:
+    """One part or cut that cannot be read is listed in `extraction_errors` instead of failing the whole call."""
+
+    def test_failures_are_isolated(self, model):
+        unlistable, readable = _CutPart("UNLISTABLE"), _CutPart("READABLE")
+        cuts = {id(readable.model_object): [_FakeFitting("F1", "bad-plane"), _FakeFitting("F2", "good-plane")]}
+
+        def iterate(raw: Any, types: Any) -> list:
+            if raw is unlistable.model_object:
+                raise RuntimeError("no booleans")
+            return cuts[id(raw)]
+
+        def plane(value: Any) -> dict:
+            if value == "bad-plane":
+                raise RuntimeError("plane unreadable")
+            return {"origin": [0, 0, 0]}
+
+        model.get_selected_objects.return_value.GetSize.return_value = 2
+        with (
+            patch.object(pp, "expand_to_parts", return_value=([unlistable, readable], [])),
+            patch.object(pp, "wrap_model_objects", return_value=[]),
+            patch.object(pp, "iterate_boolean_parts", side_effect=iterate),
+            patch.object(pp, "_plane_to_dict", side_effect=plane),
+            patch.object(pp, "Fitting", _FakeFitting),
+        ):
+            result = pp.get_elements_cut_parts().structured_content
+
+        assert result["status"] == "partial"
+        assert [e["part_guid"] for e in result["extraction_errors"]] == ["UNLISTABLE", "READABLE", "READABLE"]
+        (entry,) = result["parts_with_cuts"]
+        assert (entry["part_guid"], entry["name"], entry["profile"], entry["cut_count"]) == ("READABLE", None, "200*200", 1)
+        assert [cut["guid"] for cut in entry["cuts"]] == ["F2"]

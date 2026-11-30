@@ -194,3 +194,26 @@ class TestElementTypeClassMapping:
         assert flat[1]["default_name"] == "SteelBeam"
         assert 2 in flat
         assert flat[2]["default_name"] == "SteelBeam"
+
+
+class TestGetToleranceMalformedSection:
+    """A malformed `tolerances` section is a config error with a clear message, a missing one uses the defaults."""
+
+    @pytest.mark.parametrize("tolerances", [None, [], "0.1", 5])
+    def test_malformed_section_raises(self, tolerances):
+        with patch("tekla_mcp_server.config._load_settings") as mock_settings:
+            mock_settings.return_value = {"tolerances": tolerances}
+            with pytest.raises(ValueError, match="Invalid 'tolerances' in settings.json"):
+                get_tolerance("comparison", default=0.01)
+
+    @pytest.mark.parametrize("group", [None, [], 0.5])
+    def test_malformed_group_raises(self, group):
+        with patch("tekla_mcp_server.config._load_settings") as mock_settings:
+            mock_settings.return_value = {"tolerances": {"model": group}}
+            with pytest.raises(ValueError, match=r"Invalid 'tolerances\.model' in settings.json"):
+                get_tolerance("comparison", default=0.01)
+
+    def test_missing_group_uses_default(self):
+        with patch("tekla_mcp_server.config._load_settings") as mock_settings:
+            mock_settings.return_value = {"tolerances": {"drawings": {"snap": 1}}}
+            assert get_tolerance("comparison", default=0.01) == 0.01

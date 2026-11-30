@@ -149,10 +149,12 @@ def test_remove_components_no_match_keeps_handler_objects(model_objects):
 
 
 def test_put_components_invalid_component(model_objects):
-    """Tests put_components with an invalid component name, no work done."""
+    """An unknown component name is rejected before anything is inserted."""
     TeklaModel.select_objects([model_objects["test_wall1"]])
     result = put_components(component_name="NonExistentComponent")
-    assert result.structured_content["status"] == "warning"
+    # Tekla's failed insert of an unknown component would leave its input point as a stray control point
+    assert result.structured_content["status"] == "error"
+    assert "component catalog" in result.structured_content["message"]
 
 
 def test_put_components_with_custom_properties(model_objects):

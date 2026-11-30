@@ -376,12 +376,8 @@ def set_elements_properties(
     property_errors: list[dict] = []
     skipped_objects: list[dict[str, str]] = []
 
-    for selected_object in wrap_model_objects(selected_objects):
-        if not isinstance(selected_object, (TeklaAssembly, TeklaPart, TeklaBoltGroup, TeklaWeld)):
-            logger.warning("set_elements_properties: Unsupported object type: %s", type(selected_object).__name__)
-            skipped_objects.append({"guid": selected_object.guid, "type": type(selected_object).__name__})
-            continue
-
+    # Objects with no wrapper (e.g. components) are skipped and reported too, not dropped
+    for selected_object in _wrap_or_skip(selected_objects, (TeklaAssembly, TeklaPart, TeklaBoltGroup, TeklaWeld), skipped_objects):
         processed_count += 1
         type_label, applicable = next((label, params) for cls, label, params in _SETTABLE_PARAMETERS if isinstance(selected_object, cls))
         for parameter in given_parameters - applicable:
@@ -734,6 +730,8 @@ def get_elements_cut_parts(
     `cutting_parts` lists each cutting part once with the GUIDs of all parts it cuts.
     To move or delete openings, act on `cutting_parts`, not on every cut entry, or a shared cutter is changed more than once.
 
+    A part or cut that cannot be read is listed in `extraction_errors` instead of failing the call.
+
     Coordinates of fitting and cut plane planes and of edge chamfer ends are in the current work plane.
     """
     selected_objects = TeklaModel().get_selected_objects()
@@ -747,60 +745,71 @@ def get_elements_cut_parts(
     total_edge_chamfers = 0
 
     parts, skipped_objects = expand_to_parts(list(wrap_model_objects(selected_objects)), include_embeds)
+    # Parts or cuts that could not be read, reported instead of failing the whole call
+    extraction_errors: list[dict[str, str]] = []
     for part in parts:
         cuts: list[dict[str, Any]] = []
-        for boolean in iterate_boolean_parts(part.model_object, (BooleanPart, Fitting, CutPlane, EdgeChamfer)):
-            if isinstance(boolean, BooleanPart):
-                if boolean.Type != BooleanPart.BooleanTypeEnum.BOOLEAN_CUT:
-                    continue
-                cutting_part = wrap_model_object(boolean.OperativePart)
-                if cutting_part is None:
-                    logger.warning("get_elements_cut_parts: could not wrap OperativePart for boolean on %s, skipping", part.guid)
-                    continue
-                cutting_profile = cutting_part.profile if isinstance(cutting_part, TeklaPart) else "N/A"
-                cuts.append(
-                    {
-                        "type": "BOOLEAN_CUT",
-                        "guid": boolean.Identifier.GUID.ToString(),
-                        "cutting_part_guid": cutting_part.guid,
-                        "cutting_profile": cutting_profile,
-                    }
-                )
-                cutter = cutting_parts.setdefault(cutting_part.guid, {"guid": cutting_part.guid, "profile": cutting_profile, "cut_part_guids": []})
-                if part.guid not in cutter["cut_part_guids"]:
-                    cutter["cut_part_guids"].append(part.guid)
-                total_cut_parts += 1
-            elif isinstance(boolean, Fitting):
-                cuts.append({"type": "FITTING", "guid": boolean.Identifier.GUID.ToString(), "plane": _plane_to_dict(boolean.Plane)})
-                total_fittings += 1
-            elif isinstance(boolean, CutPlane):
-                cuts.append({"type": "CUT_PLANE", "guid": boolean.Identifier.GUID.ToString(), "plane": _plane_to_dict(boolean.Plane)})
-                total_cut_planes += 1
-            elif isinstance(boolean, EdgeChamfer):
-                chamfer = boolean.Chamfer
-                cuts.append(
-                    {
-                        "type": "EDGE_CHAMFER",
-                        "guid": boolean.Identifier.GUID.ToString(),
-                        "first_end": {"x": boolean.FirstEnd.X, "y": boolean.FirstEnd.Y, "z": boolean.FirstEnd.Z},
-                        "second_end": {"x": boolean.SecondEnd.X, "y": boolean.SecondEnd.Y, "z": boolean.SecondEnd.Z},
-                        "chamfer": {"type": str(chamfer.Type), "x": chamfer.X, "y": chamfer.Y},
-                    }
-                )
-                total_edge_chamfers += 1
+        try:
+            booleans = iterate_boolean_parts(part.model_object, (BooleanPart, Fitting, CutPlane, EdgeChamfer))
+        except Exception as e:
+            logger.exception("get_elements_cut_parts: could not list the cuts of %s: %s", part.guid, str(e))
+            extraction_errors.append({"part_guid": part.guid, "error": f"Could not list the cuts: {e}"})
+            continue
+        for boolean in booleans:
+            try:
+                if isinstance(boolean, BooleanPart):
+                    if boolean.Type != BooleanPart.BooleanTypeEnum.BOOLEAN_CUT:
+                        continue
+                    cutting_part = wrap_model_object(boolean.OperativePart)
+                    if cutting_part is None:
+                        logger.warning("get_elements_cut_parts: could not wrap OperativePart for boolean on %s, skipping", part.guid)
+                        continue
+                    cutting_profile = cutting_part.profile if isinstance(cutting_part, TeklaPart) else "N/A"
+                    cuts.append(
+                        {
+                            "type": "BOOLEAN_CUT",
+                            "guid": boolean.Identifier.GUID.ToString(),
+                            "cutting_part_guid": cutting_part.guid,
+                            "cutting_profile": cutting_profile,
+                        }
+                    )
+                    cutter = cutting_parts.setdefault(cutting_part.guid, {"guid": cutting_part.guid, "profile": cutting_profile, "cut_part_guids": []})
+                    if part.guid not in cutter["cut_part_guids"]:
+                        cutter["cut_part_guids"].append(part.guid)
+                    total_cut_parts += 1
+                elif isinstance(boolean, Fitting):
+                    cuts.append({"type": "FITTING", "guid": boolean.Identifier.GUID.ToString(), "plane": _plane_to_dict(boolean.Plane)})
+                    total_fittings += 1
+                elif isinstance(boolean, CutPlane):
+                    cuts.append({"type": "CUT_PLANE", "guid": boolean.Identifier.GUID.ToString(), "plane": _plane_to_dict(boolean.Plane)})
+                    total_cut_planes += 1
+                elif isinstance(boolean, EdgeChamfer):
+                    chamfer = boolean.Chamfer
+                    cuts.append(
+                        {
+                            "type": "EDGE_CHAMFER",
+                            "guid": boolean.Identifier.GUID.ToString(),
+                            "first_end": {"x": boolean.FirstEnd.X, "y": boolean.FirstEnd.Y, "z": boolean.FirstEnd.Z},
+                            "second_end": {"x": boolean.SecondEnd.X, "y": boolean.SecondEnd.Y, "z": boolean.SecondEnd.Z},
+                            "chamfer": {"type": str(chamfer.Type), "x": chamfer.X, "y": chamfer.Y},
+                        }
+                    )
+                    total_edge_chamfers += 1
+            except Exception as e:
+                # One cut that cannot be read must not drop the other cuts or abort the call
+                logger.exception("get_elements_cut_parts: could not read a cut of %s: %s", part.guid, str(e))
+                extraction_errors.append({"part_guid": part.guid, "error": f"Could not read a cut: {e}"})
 
         if cuts:
-            parts_with_cuts.append(
-                {
-                    "part_guid": part.guid,
-                    "name": part.name,
-                    "position": part.position,
-                    "profile": part.profile,
-                    "material": part.material,
-                    "cut_count": len(cuts),
-                    "cuts": cuts,
-                }
-            )
+            entry: dict[str, Any] = {"part_guid": part.guid}
+            # A field that cannot be read is left empty, the part's cuts are still reported
+            for key in ("name", "position", "profile", "material"):
+                try:
+                    entry[key] = getattr(part, key)
+                except Exception as e:
+                    entry[key] = None
+                    extraction_errors.append({"part_guid": part.guid, "error": f"Could not read '{key}': {e}"})
+            parts_with_cuts.append({**entry, "cut_count": len(cuts), "cuts": cuts})
 
         processed_count += 1
 
@@ -813,8 +822,12 @@ def get_elements_cut_parts(
         total_edge_chamfers,
         len(parts_with_cuts),
     )
+    if extraction_errors:
+        status = "partial"
+    else:
+        status = "success" if parts_with_cuts else "warning"
     result: dict[str, Any] = {
-        "status": "success" if parts_with_cuts else "warning",
+        "status": status,
         "selected_count": selected_objects.GetSize(),
         "processed_count": processed_count,
         "total_cut_parts_count": total_cut_parts,
@@ -824,6 +837,7 @@ def get_elements_cut_parts(
         "cutting_parts": list(cutting_parts.values()),
         "parts_with_cuts": parts_with_cuts,
         "skipped_objects": skipped_objects,
+        "extraction_errors": extraction_errors,
     }
     if not parts:
         result["message"] = "The selection contains no parts. Select parts or assemblies, reinforcement and cut parts are not checked."

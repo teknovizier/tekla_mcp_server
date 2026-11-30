@@ -15,7 +15,9 @@ import inspect
 from typing import Any
 from unittest.mock import MagicMock, patch
 
+from tekla_mcp_server.models import NumberingSeries
 from tekla_mcp_server.tekla.loader import ArrayList, BaseWeld, Beam, BoltGroup, ContourPoint, Hashtable, Position, Point
+from tekla_mcp_server.tekla.wrappers import model_object as model_object_module
 from tekla_mcp_server.tekla.wrappers.model_object import (
     EMBEDDED_DETAILS_CLASSES,
     wrap_model_object,
@@ -631,9 +633,10 @@ def test_part_set_properties_material(wall1):
     """Checks that TeklaPart material can be changed using set_properties."""
     original_material = wall1.material
 
-    changes = wall1.set_properties(material="CONCRETE-30")
+    # A catalog material, as Tekla's `Modify()` rejects one the catalog does not have
+    changes = wall1.set_properties(material="C30/37")
     assert changes["material"] == 1
-    assert wall1.material == "CONCRETE-30"
+    assert wall1.material == "C30/37"
 
     wall1.set_properties(material=original_material)
     assert wall1.material == original_material
@@ -889,3 +892,174 @@ def test_contour_points_empty_contour():
     slab = MagicMock()
     slab.Contour.ContourPoints = ArrayList()
     assert TeklaContourPlate(slab).contour_points == []
+
+
+class TestRejectedWritesAreRolledBack:
+    """A value `Modify()` rejects is restored, so later writes neither resend it nor fail because of it."""
+
+    def test_bolt_standard_is_restored_after_a_failed_modify(self):
+        model_object = _bolt()
+        model_object.Modify.side_effect = [False, True]
+        changes = TeklaBoltGroup(model_object).set_properties(bolt_standard="BAD", bolt_cut_length=50)
+        assert [e["property"] for e in changes["errors"]] == ["bolt_standard"]
+        assert changes["bolt_cut_length"] == 1
+        assert (model_object.BoltStandard, model_object.BoltSize, model_object.CutLength) == ("7990", 16.0, 50.0)
+
+    def test_bolt_value_is_restored_after_an_exception(self):
+        model_object = _bolt()
+        model_object.Modify.side_effect = [RuntimeError("locked"), True]
+        changes = TeklaBoltGroup(model_object).set_properties(bolt_size=20, bolt_tolerance=2)
+        assert changes["errors"] == [{"property": "bolt_size", "reason": "locked"}]
+        assert (model_object.BoltSize, model_object.Tolerance) == (16.0, 2.0)
+
+    @pytest.mark.parametrize("size", [0, -5, float("nan"), float("inf")])
+    def test_invalid_bolt_size_is_rejected_without_a_catalog(self, size):
+        model_object = _bolt()
+        changes = TeklaBoltGroup(model_object).set_properties(bolt_size=size)
+        assert changes["bolt_size"] == 0
+        assert changes["errors"][0]["property"] == "bolt_size"
+        model_object.Modify.assert_not_called()
+
+    def test_weld_size_is_restored_after_a_failed_modify(self):
+        model_object = _weld()
+        model_object.SizeAbove = 4.0
+        model_object.Modify.side_effect = [False, True]
+        changes = TeklaWeld(model_object).set_properties(weld_size_above=99, weld_length_above=100)
+        assert changes["errors"] == [{"property": "weld_size_above", "reason": "Modify() failed"}]
+        assert (model_object.SizeAbove, model_object.LengthAbove) == (4.0, 100.0)
+
+
+class TestPhaseWrite:
+    """The phase counts as changed only when `Modify()` saved it, and a rejected phase is restored."""
+
+    @pytest.fixture(autouse=True)
+    def phase(self):
+        with patch.object(model_object_module, "Phase", side_effect=lambda number: f"phase-{number}"):
+            yield
+
+    @pytest.mark.parametrize("wrapper,factory", [(TeklaBoltGroup, _bolt), (TeklaWeld, _weld)])
+    def test_failed_modify_restores_the_previous_phase(self, wrapper, factory):
+        model_object = factory()
+        model_object.GetPhase.return_value = (True, "phase-old")
+        model_object.SetPhase.return_value = True
+        model_object.Modify.return_value = False
+        changes = wrapper(model_object).set_properties(phase=7)
+        assert changes["phase"] == 0
+        assert changes["errors"] == [{"property": "phase", "reason": "Modify() failed"}]
+        assert [c.args[0] for c in model_object.SetPhase.call_args_list] == ["phase-7", "phase-old"]
+
+    def test_saved_phase_is_counted(self):
+        model_object = _bolt()
+        model_object.GetPhase.return_value = (True, "phase-old")
+        model_object.SetPhase.return_value = True
+        changes = TeklaBoltGroup(model_object).set_properties(phase=7)
+        assert (changes["phase"], changes["errors"]) == (1, [])
+
+    def test_rejected_set_phase_is_reported(self):
+        model_object = _bolt()
+        model_object.GetPhase.return_value = (True, "phase-old")
+        model_object.SetPhase.return_value = False
+        changes = TeklaBoltGroup(model_object).set_properties(phase=7)
+        assert changes["errors"] == [{"property": "phase", "reason": "SetPhase returned False"}]
+        model_object.Modify.assert_not_called()
+
+
+def _part_object(modify: list[bool] | bool = True) -> MagicMock:
+    """Build a mocked Part with set values, whose Modify returns `modify` (or each value in turn)."""
+    model_object = MagicMock()
+    model_object.Name, model_object.Class, model_object.Finish = "OLD", "1", "PAINT"
+    model_object.Profile.ProfileString, model_object.Material.MaterialString = "200*200", "C30/37"
+    model_object.PartNumber.Prefix, model_object.PartNumber.StartNumber = "P", 1
+    model_object.AssemblyNumber.Prefix, model_object.AssemblyNumber.StartNumber = "A", 1
+    if isinstance(modify, list):
+        model_object.Modify.side_effect = modify
+    else:
+        model_object.Modify.return_value = modify
+    return model_object
+
+
+class TestPartAndAssemblyWrites:
+    """A property counts as changed only when `Modify()` saved it, and a rejected value is restored."""
+
+    def test_saved_values_are_counted(self):
+        model_object = _part_object()
+        changes = TeklaPart(model_object).set_properties(profile="300*300", part_prefix="Q", assembly_start_number=5)
+        assert changes["errors"] == []
+        assert (changes["profile"], changes["part_prefix"], changes["assembly_start_number"]) == (1, 1, 1)
+        assert (model_object.Profile.ProfileString, model_object.PartNumber.Prefix, model_object.AssemblyNumber.StartNumber) == ("300*300", "Q", 5)
+
+    @pytest.mark.parametrize(
+        "key,value,read",
+        [
+            ("name", "NEW", lambda m: m.Name),
+            ("profile", "BAD", lambda m: m.Profile.ProfileString),
+            ("material", "BAD", lambda m: m.Material.MaterialString),
+            ("tekla_class", 9, lambda m: m.Class),
+            ("finish", "NONE", lambda m: m.Finish),
+            ("part_prefix", "Z", lambda m: m.PartNumber.Prefix),
+            ("part_start_number", 99, lambda m: m.PartNumber.StartNumber),
+            ("assembly_prefix", "Z", lambda m: m.AssemblyNumber.Prefix),
+            ("assembly_start_number", 99, lambda m: m.AssemblyNumber.StartNumber),
+        ],
+    )
+    def test_failed_modify_is_reported_and_restored(self, key, value, read):
+        model_object = _part_object(modify=False)
+        before = read(model_object)
+        changes = TeklaPart(model_object).set_properties(**{key: value})
+        assert changes[key] == 0
+        assert changes["errors"] == [{"property": key, "reason": "Modify() failed"}]
+        assert read(model_object) == before
+
+    def test_rejected_value_is_not_resent_by_a_later_write(self):
+        model_object = _part_object(modify=[False, True])
+        changes = TeklaPart(model_object).set_properties(profile="BAD", material="C40/50")
+        assert [e["property"] for e in changes["errors"]] == ["profile"]
+        assert changes["material"] == 1
+        assert (model_object.Profile.ProfileString, model_object.Material.MaterialString) == ("200*200", "C40/50")
+
+    def test_assembly_failed_modify_is_reported_and_restored(self):
+        model_object = _part_object(modify=False)
+        changes = TeklaAssembly(model_object).set_properties(name="NEW", assembly_prefix="Z")
+        assert [e["property"] for e in changes["errors"]] == ["name", "assembly_prefix"]
+        assert (changes["name"], changes["assembly_prefix"]) == (0, 0)
+        assert (model_object.Name, model_object.AssemblyNumber.Prefix) == ("OLD", "A")
+
+
+class TestPlacementNumbering:
+    """Numbering is set before the insert, so it is saved with the part instead of by a separate `Modify()`."""
+
+    def test_numbering_is_set_before_insert(self):
+        model_object = _part_object()
+        seen: dict[str, Any] = {}
+
+        def insert() -> bool:
+            seen["part"] = (model_object.PartNumber.Prefix, model_object.PartNumber.StartNumber)
+            seen["assembly"] = (model_object.AssemblyNumber.Prefix, model_object.AssemblyNumber.StartNumber)
+            return True
+
+        model_object.Insert.side_effect = insert
+        part = TeklaPart(model_object).finalize_placement(NumberingSeries(prefix="Q", start_number=7), NumberingSeries(prefix="B", start_number=3))
+        assert part is not None
+        assert seen == {"part": ("Q", 7), "assembly": ("B", 3)}
+        model_object.Modify.assert_not_called()
+
+    def test_no_numbering_keeps_the_defaults(self):
+        model_object = _part_object()
+        model_object.Insert.return_value = True
+        TeklaPart(model_object).finalize_placement(None, None)
+        assert (model_object.PartNumber.Prefix, model_object.AssemblyNumber.Prefix) == ("P", "A")
+        model_object.Modify.assert_not_called()
+
+    def test_failed_insert_returns_none(self):
+        model_object = _part_object()
+        model_object.Insert.return_value = False
+        assert TeklaPart(model_object).finalize_placement(NumberingSeries(prefix="Q", start_number=7), None) is None
+
+    @pytest.mark.parametrize("wrapper,setter", [(TeklaPart, "part_number"), (TeklaPart, "assembly_number"), (TeklaAssembly, "assembly_number")])
+    def test_numbering_setter_raises_and_restores_on_failed_modify(self, wrapper, setter):
+        model_object = _part_object(modify=False)
+        series = model_object.PartNumber if setter == "part_number" else model_object.AssemblyNumber
+        before = (series.Prefix, series.StartNumber)
+        with pytest.raises(RuntimeError, match="Modify"):
+            setattr(wrapper(model_object), setter, NumberingSeries(prefix="Z", start_number=99))
+        assert (series.Prefix, series.StartNumber) == before

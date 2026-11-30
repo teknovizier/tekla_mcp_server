@@ -547,6 +547,8 @@ def get_oriented_box(part: TeklaPart, work_plane_handler: Any) -> OrientedBox | 
         (mx.X, mx.Y, mx.Z),
     )
     global_solid = part.get_solid()
+    if global_solid is None:
+        return own_box
     gmn, gmx = global_solid.MinimumPoint, global_solid.MaximumPoint
     global_box = OrientedBox.from_local_extent((0, 0, 0), (1, 0, 0), (0, 1, 0), (gmn.X, gmn.Y, gmn.Z), (gmx.X, gmx.Y, gmx.Z))
     return smaller_box(own_box, global_box)
@@ -653,6 +655,34 @@ def _read_all_materials() -> list[dict[str, str]]:
                 }
             )
     return result
+
+
+def find_catalog_component(name: str) -> str | None:
+    """
+    Find a component in Tekla's component catalog by name, in any case.
+
+    Not cached, so a custom component added during the session is found. Reading the
+    catalog takes well under a second.
+
+    Args:
+        name: Component name
+
+    Returns:
+        The catalog's spelling of the name, or None when the catalog has no such component
+
+    Raises:
+        ConnectionError: If the component catalog is unavailable
+    """
+    catalog = CatalogHandler()
+    if not catalog.GetConnectionStatus():
+        raise ConnectionError("Tekla's component catalog is unavailable, so the component name cannot be checked")
+    wanted = name.strip().lower()
+    items = catalog.GetComponentItems()
+    while items.MoveNext():
+        catalog_name = str(items.Current.Name)
+        if catalog_name.lower() == wanted:
+            return catalog_name
+    return None
 
 
 def get_all_rebar_items() -> list[dict[str, str]]:

@@ -44,6 +44,7 @@ Mock the Tekla API but import Tekla wrappers, so they need a local Tekla install
 - `test_operations.py`: Boolean cuts, cut part conversion, macros
 - `test_properties.py`: Property get/set, UDAs, numbering, comparison, IFC property copy
 - `test_drawings.py`: Drawing retrieval and properties
+- `test_resources.py`: Every resource, and every filter field and operator run through `select_elements_by_filter`
 - `test_modeling.py`: Modeling operations (beams, columns, grids, etc.)
 
 ## Running Tests

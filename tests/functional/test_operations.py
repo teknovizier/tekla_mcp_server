@@ -11,7 +11,7 @@ import pytest
 
 from tekla_mcp_server.config import get_advanced_option_directories
 from tekla_mcp_server.models import AttachmentPair, BeamInput, PanelInput, PointInput
-from tekla_mcp_server.providers.modeling_provider import place_beams, place_panels
+from tekla_mcp_server.providers.modeling_provider import move_elements, place_beams, place_panels
 from tekla_mcp_server.providers.properties_provider import get_elements_cut_parts
 from tekla_mcp_server.providers.operations_provider import (
     attach_rebars,
@@ -718,3 +718,24 @@ def test_find_nearby_elements_slab_bearing(nearby_layout):
     assert slab["axis_overlap_mm"]["thickness"] == pytest.approx(180.0, abs=0.5)
     assert slab["orientation"]["length"]["label"] == "perpendicular"
     assert slab["orientation"]["thickness"]["label"] == "perpendicular"
+
+
+def test_find_nearby_elements_sees_a_neighbour_move_away():
+    """Cached solids and indexes must not survive a move: a neighbour moved away is no longer found."""
+    walls = [
+        PanelInput(
+            start_point=PointInput(x=46000, y=y, z=0), end_point=PointInput(x=48000, y=y, z=0), profile="3000*200", material="Concrete_Undefined", tekla_class=1, name=f"MCP_TEST_NEARBY_CACHE_{i}"
+        )
+        for i, y in enumerate((0, 250))
+    ]
+    model = TeklaModel()
+    source, neighbour = (model.get_object_by_guid(r["guid"]) for r in place_panels(panels=walls).structured_content["results"])
+    try:
+        assert _guid(neighbour) in _nearby_rows(find_nearby_elements(guids=[_guid(source)], radius_mm=100.0))
+        TeklaModel.select_objects([neighbour])
+        assert move_elements(dy=3000).structured_content["success"] is True
+        assert _guid(neighbour) not in _nearby_rows(find_nearby_elements(guids=[_guid(source)], radius_mm=100.0))
+    finally:
+        for wall in (source, neighbour):
+            wall.Delete()
+        model.commit_changes()

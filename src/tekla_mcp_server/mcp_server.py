@@ -39,7 +39,7 @@ class ReadOnlyToolFilter(Transform):
         Returns:
             Read-only tools
         """
-        return [t for t in tools if t.annotations and t.annotations.readOnlyHint]
+        return [t for t in tools if t.annotations and t.annotations.read_only_hint]
 
 
 mcp = FastMCP("Tekla MCP Server")

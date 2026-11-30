@@ -18,10 +18,29 @@ from tekla_mcp_server.providers.operations_provider import run_macro
 from tekla_mcp_server.tekla.wrappers.model import TeklaModel
 from tekla_mcp_server.tekla.component_handlers import HandlerRegistry
 from tekla_mcp_server.tekla.loader import CustomPart, Int32, Part
-from tekla_mcp_server.tekla.utils import ensure_macro_installed, ensure_transformation_plane, get_wall_pairs, insert_component, insert_detail, wait_for_macro
+from tekla_mcp_server.tekla.utils import ensure_macro_installed, ensure_transformation_plane, find_catalog_component, get_wall_pairs, insert_component, insert_detail, wait_for_macro
 
 
 components_provider = LocalProvider()
+
+
+def _wanted_component_names(component_names: list[str]) -> dict[str, str]:
+    """
+    Map the lowercased component names to their given spelling.
+
+    Args:
+        component_names: Component names as given by the caller
+
+    Returns:
+        Lowercased name -> trimmed name
+
+    Raises:
+        ValueError: If every name is blank
+    """
+    wanted = {name.strip().lower(): name.strip() for name in component_names if name.strip()}
+    if not wanted:
+        raise ValueError("`component_names` must contain at least one non-blank name")
+    return wanted
 
 
 def _manage_components_on_selected_objects(
@@ -298,8 +317,16 @@ def put_components(
     - Then read `tekla://components/{component_key}` to get custom properties for a specific component.
     - Use Tekla config keys (e.g. `SpacBarsBottPri`, `BottGradePri`) as property names, NOT user-friendly descriptions.
     - Example: For 'MeshBars', read the schema to get: `SpacBarsBottPri` for 'bottom primary bars spacing', `BottGradePri` for 'bottom primary bars reinforcement grade'.
+    - A component not listed in `tekla://components` must exist in Tekla's component catalog, otherwise nothing is inserted.
     """
     component = BaseComponent(name=component_name, properties_set=properties_set, custom_properties=custom_properties or None)
+    # Configured components are trusted, as the catalog does not list some of them by name (e.g. 'Lifting Anchor').
+    # Any other name must be in the catalog: Tekla's failed insert of an unknown one still leaves its input point behind
+    if not get_config().get_component_by_tekla_name(component.name):
+        catalog_name = find_catalog_component(component.name)
+        if catalog_name is None:
+            raise ValueError(f"Component '{component.name}' is neither in `tekla://components` nor in Tekla's component catalog")
+        component.name = catalog_name
 
     result = _manage_components_on_selected_objects(_put_single_component, component)
     return result
@@ -313,9 +340,9 @@ def remove_components(
     """
     Remove components with the given names from selected elements.
     """
+    wanted = _wanted_component_names(component_names)
     model = TeklaModel()
     selected_objects = list(model.get_selected_objects())
-    wanted = {name.strip().lower(): name.strip() for name in component_names if name.strip()}
 
     matches: dict[str, Any] = {}  # component GUID -> component
     hosts: dict[str, list[Any]] = {}  # component GUID -> selected parts that hold it
@@ -338,7 +365,13 @@ def remove_components(
     kept_on_hosts: dict[str, set[int]] = {}  # component name -> IDs of host parts where a delete failed
     failed_count = 0
     for guid, comp in matches.items():
-        if comp.Delete():
+        # An exception must not abort the loop, the components deleted so far still need the cleanup and commit
+        try:
+            deleted = comp.Delete()
+        except Exception as e:
+            logger.exception("Deleting component '%s' (%s) raised: %s", comp.Name, comp.Identifier.GUID, str(e))
+            deleted = model.model.SelectModelObject(comp.Identifier) is None
+        if deleted:
             removed[comp.Name] = removed.get(comp.Name, 0) + 1
             for host in hosts[guid]:
                 cleanup_hosts.setdefault(comp.Name, {})[host.Identifier.ID] = host
@@ -395,9 +428,9 @@ def explode_components(
     """
     # The Open API has no explode method for components, so the bundled macro runs
     # Tekla's native command on a selection made of just the matched components
+    wanted = _wanted_component_names(component_names)
     model = TeklaModel()
     selected_objects = list(model.get_selected_objects())
-    wanted = {name.strip().lower(): name.strip() for name in component_names if name.strip()}
 
     matches: dict[str, Any] = {}  # component GUID -> component
     for obj in selected_objects:
@@ -419,7 +452,9 @@ def explode_components(
         EXPLODE_COMPONENTS_MACRO = "TeklaMCPExplodeSelectedComponents.cs"
         ensure_macro_installed(EXPLODE_COMPONENTS_MACRO, category="modeling")
         try:
-            TeklaModel.select_objects(matches.values())
+            # The macro explodes whatever is selected, so it must not run on the caller's own selection
+            if not TeklaModel.select_objects(matches.values()):
+                raise RuntimeError("Could not select the matched components, nothing was exploded.")
             macro_result = run_macro(macro_name=EXPLODE_COMPONENTS_MACRO)
             if macro_result.structured_content.get("status") != "success":
                 raise RuntimeError(f"Explode macro '{EXPLODE_COMPONENTS_MACRO}' failed.")

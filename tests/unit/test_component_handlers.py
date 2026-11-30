@@ -4,6 +4,10 @@ Unit tests for component handlers.
 Tests the HandlerRegistry and LiftingAnchorsHandler classes.
 """
 
+import sys
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
 import pytest
 
 from tekla_mcp_server.tekla.component_handlers import HandlerRegistry, LiftingAnchorsHandler
@@ -87,5 +91,43 @@ class TestPostProcessRecesses:
     def test_recesses_only_after_an_insert(self, handler, monkeypatch, inserted, expected_calls):
         calls = []
         monkeypatch.setattr(handler, "_process_recesses", lambda obj, cog: calls.append(obj))
+        # `post_process` imports `tekla.utils` inside, which loads the Tekla DLLs, so a stand-in keeps the test runnable in CI
+        monkeypatch.setitem(sys.modules, "tekla_mcp_server.tekla.utils", SimpleNamespace(insert_component=MagicMock(return_value=True)))
         count = handler.post_process(component=None, selected_object="part", initial_count=inserted, context={"number_of_anchors": 2})
         assert (count, len(calls)) == (inserted, expected_calls)
+
+
+class TestRecessCutterCleanup:
+    """`add_cut` deletes the cutter only after a cut that removed volume, so the handler removes it otherwise."""
+
+    def _create(self, cut_ok: bool, inserted: bool = True) -> tuple[bool, MagicMock]:
+        beam = MagicMock()
+        beam.Insert.return_value = inserted
+        target, cutter = MagicMock(), MagicMock()
+        target.add_cut.return_value = cut_ok
+        selected = MagicMock()
+        selected.GetSolid.return_value.MinimumPoint.Z = 0.0
+        selected.GetSolid.return_value.MaximumPoint.Z = 200.0
+        # The handler imports these inside the method, so stand-ins keep the test free of Tekla DLLs
+        loader = SimpleNamespace(Beam=MagicMock(return_value=beam), Point=MagicMock(), Position=MagicMock(), Solid=MagicMock())
+        wrappers = SimpleNamespace(wrap_model_object=lambda raw: target if raw is selected else cutter)
+        with patch.dict(sys.modules, {"tekla_mcp_server.tekla.loader": loader, "tekla_mcp_server.tekla.wrappers.model_object": wrappers}):
+            result = LiftingAnchorsHandler()._create_boolean_cut(selected, 0.0, 0.0, 50.0, 0.0, 100.0)
+        if inserted:
+            target.add_cut.assert_called_once_with(cutter, True)
+        return result, beam
+
+    def test_cutter_is_kept_for_add_cut_after_a_cut(self):
+        result, beam = self._create(cut_ok=True)
+        assert result is True
+        beam.Delete.assert_not_called()
+
+    def test_cutter_is_deleted_after_a_failed_cut(self):
+        result, beam = self._create(cut_ok=False)
+        assert result is False
+        beam.Delete.assert_called_once()
+
+    def test_nothing_to_delete_when_insert_fails(self):
+        result, beam = self._create(cut_ok=False, inserted=False)
+        assert result is False
+        beam.Delete.assert_not_called()

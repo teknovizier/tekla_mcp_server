@@ -244,7 +244,9 @@ def test_failed_delete_commit_redraws_and_keeps_the_count():
         content = mp.delete_elements().structured_content
 
     redraw.assert_called_once()
-    assert content["status"] == "error"
+    # A failed commit does not undo the deletes, so the status must not invite a retry
+    assert content["status"] == "success"
+    assert content["commit_success"] is False
     assert content["message"].startswith("Deleted 2 of 2 objects, but commit_changes() failed")
     assert "redrawn to show them" in content["message"]
 
@@ -270,3 +272,82 @@ class TestCheckGridAxis:
     def test_invalid_axis_is_rejected(self, coordinates, labels, message):
         with pytest.raises(ValueError, match=message):
             mp._check_grid_axis("X", coordinates, labels)
+
+
+class TestMoveCopyFailures:
+    """Tekla reports a refused move or copy by its return value, and a child goes along only with a moved carrier."""
+
+    def _part_and_rebar(self) -> list[MagicMock]:
+        return [_typed(mp.TeklaPart, 1), _typed(mp.TeklaReinforcement, 2, Father=_raw(1))]
+
+    def _failed(self, result: dict) -> dict[str, str]:
+        return {r["guid"]: r["message"] for r in result["results"] if not r["success"]}
+
+    def test_child_is_carried_when_its_part_moves(self, operation):
+        operation.MoveObject.return_value = True
+        result = _run(False, [self._part_and_rebar()])
+        assert (result["success"], result["total"], result["succeeded"]) == (True, 1, 1)
+        assert "1 more went along with their parts" in result["message"]
+        assert operation.MoveObject.call_count == 1
+
+    def test_child_listed_before_its_part_is_still_carried(self, operation):
+        operation.MoveObject.return_value = True
+        result = _run(False, [list(reversed(self._part_and_rebar()))])
+        assert result["success"] is True and operation.MoveObject.call_count == 1
+
+    def test_refused_move_fails_the_part_and_its_child(self, operation):
+        operation.MoveObject.return_value = False
+        result = _run(False, [self._part_and_rebar()])
+        assert result["success"] is False
+        assert self._failed(result) == {"guid-1": "Tekla refused to move the object", "guid-2": "Not moved, as the part that carries it failed to move"}
+        assert operation.MoveObject.call_count == 1
+
+    def test_raising_move_fails_the_part_and_its_child(self, operation):
+        operation.MoveObject.side_effect = RuntimeError("locked")
+        result = _run(False, [self._part_and_rebar()])
+        assert self._failed(result) == {"guid-1": "locked", "guid-2": "Not moved, as the part that carries it failed to move"}
+
+    def test_copy_returning_none_fails(self, operation):
+        operation.CopyObject.return_value = None
+        result = _run(True, [self._part_and_rebar()])
+        assert result["succeeded"] == 0
+        assert set(self._failed(result)) == {"guid-1", "guid-2"}
+
+    def test_refused_joint_bolt_is_reported(self, operation):
+        bolt = _raw_bolt(50, 1, 2)
+        bolt.Identifier.GUID.ToString.return_value = "bolt-50"
+        operation.MoveObject.side_effect = lambda obj, vec: obj is not bolt
+        result = _run(False, [[_typed(mp.TeklaPart, 1, [bolt]), _typed(mp.TeklaPart, 2, [bolt])]])
+        assert operation.MoveObject.call_count == 3
+        assert self._failed(result) == {"bolt-50": "Bolt group joining moved parts was not moved: Tekla refused to move it"}
+
+
+class TestDeleteFailures:
+    """An exception from one `Delete()` must not abort the loop, so the deletes so far are counted and committed."""
+
+    def _delete(self, objects: list[MagicMock], present: set[int], commit: bool = True) -> tuple[dict, MagicMock]:
+        with patch.object(mp, "TeklaModel") as model_class, patch.object(mp, "_redraw_active_views", return_value=True):
+            model = model_class.return_value
+            model.get_selected_objects.return_value = objects
+            model.commit_changes.return_value = commit
+            model.model.SelectModelObject.side_effect = lambda identifier: object() if identifier.ID in present else None
+            return mp.delete_elements().structured_content, model
+
+    def _object(self, object_id: int, delete: bool | Exception) -> MagicMock:
+        obj = _raw(object_id)
+        if isinstance(delete, Exception):
+            obj.Delete.side_effect = delete
+        else:
+            obj.Delete.return_value = delete
+        return obj
+
+    def test_exception_does_not_abort_the_loop(self):
+        objects = [self._object(1, RuntimeError("locked")), self._object(2, True), self._object(3, True)]
+        result, model = self._delete(objects, present={1})
+        assert (result["status"], result["total_deleted"], result["failed_count"]) == ("partial", 2, 1)
+        assert all(obj.Delete.called for obj in objects)
+        model.commit_changes.assert_called_once()
+
+    def test_exception_on_an_object_already_gone_counts_as_deleted(self):
+        result, _ = self._delete([self._object(1, RuntimeError("father deleted"))], present=set())
+        assert (result["status"], result["total_deleted"]) == ("success", 1)

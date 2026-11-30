@@ -549,35 +549,54 @@ def _move_or_copy_elements(dx: float, dy: float, dz: float, copy: bool) -> ToolR
     part_ids = {item.id for item in objects if isinstance(item, TeklaPart)}
     carried = 0
     moved_ids: set[int] = set()
+    # Children whose carrier part is selected, settled once it is known whether that part was moved
+    children: list[TeklaModelObject] = []
 
     for part in objects:
         if part.id in handled_ids:
             continue
         handled_ids.add(part.id)
         if _carrier_ids(part) & part_ids:
-            carried += 1
+            children.append(part)
             continue
         try:
+            # MoveObject returns False and CopyObject None on failure, neither raises
             if copy:
-                Operation.CopyObject(part.model_object, move_vec)
+                done = Operation.CopyObject(part.model_object, move_vec) is not None
             else:
-                Operation.MoveObject(part.model_object, move_vec)
+                done = bool(Operation.MoveObject(part.model_object, move_vec))
+        except Exception as e:
+            logger.exception("Failed to %s part %s: %s", op, part.guid, str(e))
+            results.append(PlacementResult(success=False, guid=part.guid, message=str(e)))
+            continue
+        if done:
             succeeded += 1
             moved_ids.add(part.id)
             results.append(PlacementResult(success=True, guid=part.guid))
-        except Exception as e:
-            logger.exception("Failed to %s part %s: %s", op, part.guid, str(e))
-            results.append(PlacementResult(success=False, message=str(e)))
+        else:
+            logger.warning("Tekla refused to %s %s", op, part.guid)
+            results.append(PlacementResult(success=False, guid=part.guid, message=f"Tekla refused to {op} the object"))
+
+    # A child went along only if its carrier part was actually moved or copied
+    for child in children:
+        if _carrier_ids(child) & moved_ids:
+            carried += 1
+        else:
+            results.append(PlacementResult(success=False, guid=child.guid, message=f"Not {action.lower()}, as the part that carries it failed to {op}"))
 
     if not copy:
         for bolt in _joint_bolts(objects, moved_ids, handled_ids):
             guid = bolt.Identifier.GUID.ToString()
             try:
-                Operation.MoveObject(bolt, move_vec)
-                carried += 1
+                done = bool(Operation.MoveObject(bolt, move_vec))
+                error = "" if done else "Tekla refused to move it"
             except Exception as e:
                 logger.exception("Failed to move bolt group %s joining moved parts: %s", guid, str(e))
-                results.append(PlacementResult(success=False, guid=guid, message=f"Bolt group joining moved parts was not moved: {e}"))
+                done, error = False, str(e)
+            if done:
+                carried += 1
+            else:
+                results.append(PlacementResult(success=False, guid=guid, message=f"Bolt group joining moved parts was not moved: {error}"))
 
     total = len(results)
     commit_success = model.commit_changes()
@@ -750,8 +769,14 @@ def delete_elements() -> ToolResult:
     deleted = 0
     failed_count = 0
     for obj in objects:
+        # An exception must not abort the loop, the objects deleted so far still need the commit
+        try:
+            success = obj.Delete()
+        except Exception as e:
+            logger.exception("Deleting %s (%s) raised: %s", type(obj).__name__, obj.Identifier.GUID, str(e))
+            success = False
         # An attached object listed after its father part is already gone with it, which still counts as deleted
-        if obj.Delete() or model.model.SelectModelObject(obj.Identifier) is None:
+        if success or model.model.SelectModelObject(obj.Identifier) is None:
             deleted += 1
         else:
             failed_count += 1
@@ -764,15 +789,10 @@ def delete_elements() -> ToolResult:
     if not deleted:
         status = "error"
         message = f"None of the {count} objects could be deleted"
-    elif not commit_success:
-        status = "error"
-        message = f"Deleted {deleted} of {count} objects{_commit_failure_note(False, f'deleting {deleted} objects')}"
-    elif failed_count:
-        status = "partial"
-        message = f"Deleted {deleted} of {count} objects"
     else:
-        status = "success"
-        message = f"Deleted {deleted} of {count} objects"
+        # A failed commit does not undo the deletes, so the status reflects the deletes themselves
+        status = "partial" if failed_count else "success"
+        message = f"Deleted {deleted} of {count} objects{_commit_failure_note(bool(commit_success), f'deleting {deleted} objects')}"
 
     logger.info("Deleted %d of %d objects (commit: %s)", deleted, count, commit_success)
     result: dict[str, Any] = {
