@@ -58,7 +58,7 @@ If this does not work due to Tekla errors (`Trimble.Remoting.RemotingIOException
 
 ```bash
 set PYTHONPATH=src
-python src\tekla_mcp_server\mcp_server.py --transport http [--host 127.0.0.1] [--port 9000]
+python src/tekla_mcp_server/mcp_server.py --transport http [--host 127.0.0.1] [--port 9000]
 ```
 
 OR
