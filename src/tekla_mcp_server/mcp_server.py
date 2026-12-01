@@ -9,8 +9,8 @@ from fastmcp import FastMCP
 from fastmcp.server.transforms import ResourcesAsTools, Transform
 import argparse
 
-import sys
-import os
+#import sys
+#import os
 # TODO: This is needed when PYHTHONPATH can not be set due to environment restrictions or agent limitations
 # When this is the case, uncomment the following line to manually add the parent directory to sys.path
 # Otherwise, run the server as follows from the project root as follows:
