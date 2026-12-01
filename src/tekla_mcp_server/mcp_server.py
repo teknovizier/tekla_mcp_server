@@ -11,7 +11,7 @@ import argparse
 
 #import sys
 #import os
-# TODO: This is needed when PYHTHONPATH can not be set due to environment restrictions or agent limitations
+# TODO: This is needed when PYTHONPATH can not be set due to environment restrictions or agent limitations
 # When this is the case, uncomment the following line to manually add the parent directory to sys.path
 # Otherwise, run the server as follows from the project root as follows:
 # set PYTHONPATH=src
