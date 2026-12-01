@@ -11,7 +11,15 @@ import argparse
 
 import sys
 import os
-sys.path.append(os.path.dirname(os.path.dirname(__file__)))
+# TODO: This is needed when PYHTHONPATH can not be set due to environment restrictions or agent limitations
+# When this is the case, uncomment the following line to manually add the parent directory to sys.path
+# Otherwise, run the server as follows from the project root as follows:
+# set PYTHONPATH=src
+# python src/tekla_mcp_server/mcp_server.py
+# OR
+# cd src
+# python -m tekla_mcp_server.mcp_server
+#sys.path.append(os.path.dirname(os.path.dirname(__file__)))
 
 from tekla_mcp_server.config import get_config
 from tekla_mcp_server.init import logger
@@ -56,7 +64,7 @@ mcp.add_provider(modeling_provider)
 # Run the MCP server locally
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Run the Tekla MCP Server")
-    parser.add_argument("--transport", type=str, choices=["http", "stdio", "streamable-http", "sse"], default="http", help="Transport protocol to use (default: http)")
+    parser.add_argument("--transport", type=str, choices=["http", "stdio", "streamable-http", "sse"], default="stdio", help="Transport protocol to use (default: stdio)")
     parser.add_argument("--host", type=str, default="127.0.0.1", help="Host to run the server on")
     parser.add_argument("--port", type=int, default=9000, help="Port to run the server on")
     args = parser.parse_args()
