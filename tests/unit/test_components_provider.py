@@ -11,12 +11,14 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from fastmcp.tools import ToolResult
+from typing import Any
 
 if os.getenv("CI") == "true":
     pytest.skip("Skipping all tests (Tekla not available in CI)", allow_module_level=True)
 
 # `providers/__init__` exports the provider object under the module's name, so load the module itself
 cp = importlib.import_module("tekla_mcp_server.providers.components_provider")
+InsertReport = importlib.import_module("tekla_mcp_server.tekla.utils").InsertReport
 
 
 class FakePart(MagicMock):
@@ -218,3 +220,81 @@ class TestPutComponentsCatalogCheck:
         _, find, manage = self._put("MeshBars", None)
         find.assert_not_called()
         manage.assert_called_once()
+
+
+class TestInsertReportInResult:
+    """Refused and childless inserts reach the tool result, in the text content too."""
+
+    @staticmethod
+    def _run_with_report(objects: list, callback: MagicMock, report: Any) -> ToolResult:
+        selection = MagicMock()
+        selection.__iter__.return_value = iter(objects)
+        selection.GetSize.return_value = len(objects)
+        with patch.object(cp, "Part", FakePart):
+            return cp._process_detail_or_component(selection, callback, MagicMock(), MagicMock(), report=report)
+
+    def test_empty_component_is_listed_and_the_status_stays_success(self):
+        report = InsertReport()
+        callback = MagicMock(side_effect=lambda *a, **k: k["report"].empty.append({"name": "C", "guid": "g", "host_guid": "h1"}) or 1)
+        result = self._run_with_report([_obj("h1")], callback, report)
+        content = result.structured_content
+        assert content["status"] == "success"
+        assert content["processed_components_count"] == 1
+        assert content["empty_components"] == [{"name": "C", "guid": "g", "host_guid": "h1"}]
+        # the text block is rendered when the result is created, so the notes must be in it
+        assert "empty_components" in result.content[0].text
+
+    def test_refused_host_makes_a_successful_batch_partial(self):
+        report = InsertReport()
+
+        def callback(model, component, host, *args, report):
+            if host.Identifier.GUID.ToString() == "bad":
+                report.refused.append({"name": "C", "host_guid": "bad", "reason": "already_exists"})
+                return 0
+            return 1
+
+        result = self._run_with_report([_obj("good"), _obj("bad")], callback, report)
+        content = result.structured_content
+        assert content["status"] == "partial"
+        assert content["refused_components"][0]["reason"] == "already_exists"
+        assert "refused_components" in result.content[0].text
+
+    def test_only_refused_hosts_is_a_warning_with_the_reason(self):
+        report = InsertReport()
+        callback = MagicMock(side_effect=lambda *a, **k: k["report"].refused.append({"name": "C", "host_guid": "h1", "reason": "insert_failed"}) or 0)
+        content = self._run_with_report([_obj("h1")], callback, report).structured_content
+        assert content["status"] == "warning"
+        assert content["refused_components"] == [{"name": "C", "host_guid": "h1", "reason": "insert_failed"}]
+        assert "refused" in content["message"]
+
+    def test_failure_after_an_insert_keeps_the_note_and_links_it_by_host_guid(self):
+        report = InsertReport()
+
+        def callback(model, component, host, *args, report):
+            report.empty.append({"name": "C", "guid": "g", "host_guid": "h1"})
+            raise RuntimeError("recess failed")
+
+        content = self._run_with_report([_obj("h1")], callback, report).structured_content
+        assert content["errors"][0]["guid"] == content["empty_components"][0]["host_guid"] == "h1"
+
+    def test_no_report_adds_no_fields_and_the_callback_gets_no_report(self):
+        callback = MagicMock(return_value=1)
+        result = self._run_with_report([_obj("h1")], callback, None)
+        assert "empty_components" not in result.structured_content and "refused_components" not in result.structured_content
+        assert "report" not in callback.call_args.kwargs
+
+
+class TestPutSingleComponentReport:
+    """The report reaches the insert and the handler."""
+
+    def test_report_is_passed_to_the_insert_and_the_handler(self):
+        report, host, handler = InsertReport(), MagicMock(), MagicMock()
+        handler.pre_process.return_value = {"ctx": 1}
+        handler.post_process.return_value = 2
+        component = MagicMock(number=30000080)
+        with patch.object(cp.HandlerRegistry, "get", return_value=handler), patch.object(cp, "insert_component", return_value=True) as insert:
+            # the work plane decorator needs a live model, so the undecorated function is called
+            count = cp._put_single_component.__wrapped__(MagicMock(), component, host, report=report)
+        assert count == 2
+        assert insert.call_args.args == (host, component, report)
+        assert handler.post_process.call_args.args == (component, host, 1, {"ctx": 1}, report)

@@ -116,6 +116,18 @@ class TestPostProcessRecesses:
         assert (count, len(calls)) == (inserted, expected_calls)
 
 
+class TestPostProcessReport:
+    """The extra anchors of the 4-anchor configuration are inserted with the report."""
+
+    def test_report_is_passed_to_the_extra_insert(self, handler, monkeypatch):
+        monkeypatch.setattr(handler, "_process_recesses", lambda obj, cog: None)
+        insert = MagicMock(return_value=True)
+        monkeypatch.setitem(sys.modules, "tekla_mcp_server.tekla.utils", SimpleNamespace(insert_component=insert))
+        component, report = MagicMock(), object()
+        handler.post_process(component=component, selected_object="part", initial_count=1, context={"number_of_anchors": 4}, report=report)
+        assert insert.call_args.args == ("part", component, report)
+
+
 class TestRecessCutterCleanup:
     """`add_cut` deletes the cutter only after a cut that removed volume, so the handler removes it otherwise."""
 

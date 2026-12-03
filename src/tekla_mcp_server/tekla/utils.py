@@ -9,6 +9,7 @@ import re
 import shutil
 import time
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 from functools import wraps, lru_cache
 from typing import Any, Literal
 from collections.abc import Callable, Iterator
@@ -57,6 +58,20 @@ from tekla_mcp_server.tekla.wrappers.model import TeklaModel
 from tekla_mcp_server.tekla.wrappers.model_object import TeklaModelObject, TeklaAssembly, TeklaPart, TeklaReinforcement, wrap_model_object, wrap_model_objects
 
 
+@dataclass
+class InsertReport:
+    """
+    Outcome notes for component inserts that need a look.
+
+    Attributes:
+        empty: Components Tekla accepted but that have no children (name, guid, host_guid)
+        refused: Inserts Tekla refused (name, host_guid, reason: 'already_exists' or 'insert_failed')
+    """
+
+    empty: list[dict[str, str]] = field(default_factory=list)
+    refused: list[dict[str, str]] = field(default_factory=list)
+
+
 def ensure_transformation_plane(func: Callable[..., Any]) -> Callable[..., Any]:
     """
     Decorator that sets the transformation plane before execution and restores it after.
@@ -102,7 +117,59 @@ def ensure_transformation_plane(func: Callable[..., Any]) -> Callable[..., Any]:
     return wrapper
 
 
-def insert_detail(selected_object: ModelObject, component: BaseComponent, point: Point, reverse: bool = False) -> bool:
+def _host_has_component(host: ModelObject, comp: Any) -> bool:
+    """
+    Check whether the host already carries another component with the same name.
+
+    Args:
+        host: Object the component is attached to
+        comp: Component that was just tried
+
+    Returns:
+        True if a different component with the same name is on the host
+    """
+    get_components = getattr(host, "GetComponents", None)
+    if get_components is None:
+        return False
+    own_guid = str(comp.Identifier.GUID)
+    wanted = str(comp.Name).lower()
+    for other in get_components():
+        # A refused insert can leave its own component behind, which is not an earlier one
+        if str(other.Name).lower() == wanted and str(other.Identifier.GUID) != own_guid:
+            return True
+    return False
+
+
+def _try_insert(comp: Any, host: ModelObject, report: InsertReport | None = None) -> bool:
+    """
+    Try to insert a component and note anything unusual in the report.
+
+    A refused insert is noted as 'already_exists' when the host has the same component, else as 'refused'. Tekla 2026 SP5 can
+    also report a refused insert as a success, but a valid component can have no children too. Such a component is kept and noted.
+
+    Args:
+        comp: Detail, seam or component ready to insert
+        host: Object the component is attached to
+        report: Collects refused and childless inserts
+
+    Returns:
+        True if Tekla reported a successful insert, False otherwise
+    """
+    host_guid = str(host.Identifier.GUID)
+    if not comp.Insert():
+        if report is not None:
+            reason = "already_exists" if _host_has_component(host, comp) else "insert_failed"
+            report.refused.append({"name": str(comp.Name), "host_guid": host_guid, "reason": reason})
+        return False
+    children = comp.GetChildren()
+    if children is None or children.GetSize() == 0:
+        logger.warning("Component '%s' was inserted with no children", comp.Name)
+        if report is not None:
+            report.empty.append({"name": str(comp.Name), "guid": str(comp.Identifier.GUID), "host_guid": host_guid})
+    return True
+
+
+def insert_detail(selected_object: ModelObject, component: BaseComponent, point: Point, reverse: bool = False, report: InsertReport | None = None) -> bool:
     """
     Inserts a custom detail component into a Tekla model at a specified point.
 
@@ -111,6 +178,7 @@ def insert_detail(selected_object: ModelObject, component: BaseComponent, point:
         component: The component to insert
         point: The reference point for the detail
         reverse: If True, inserts detail in reverse direction (default False)
+        report: Collects refused and childless inserts
 
     Returns:
         True if insertion was successful, False otherwise
@@ -129,7 +197,7 @@ def insert_detail(selected_object: ModelObject, component: BaseComponent, point:
             d.SetAttribute(key, value)
     d.SetReferencePoint(point)
 
-    return d.Insert()
+    return _try_insert(d, selected_object, report)
 
 
 def insert_seam(primary_object: ModelObject, secondary_object: ModelObject, component: BaseComponent, point1: Point, point2: Point) -> bool:
@@ -161,16 +229,17 @@ def insert_seam(primary_object: ModelObject, secondary_object: ModelObject, comp
             s.SetAttribute(key, value)
     s.SetInputPositions(point1, point2)
 
-    return s.Insert()
+    return _try_insert(s, primary_object)
 
 
-def insert_component(selected_object: ModelObject, component: BaseComponent) -> bool:
+def insert_component(selected_object: ModelObject, component: BaseComponent, report: InsertReport | None = None) -> bool:
     """
     Inserts a component into a Tekla model to the specified object.
 
     Args:
         selected_object: The object to attach the component to
         component: The component to insert
+        report: Collects refused and childless inserts
 
     Returns:
         True if insertion was successful, False otherwise
@@ -185,7 +254,7 @@ def insert_component(selected_object: ModelObject, component: BaseComponent) -> 
     ci = ComponentInput()
     ci.AddInputObject(selected_object)
     c.SetComponentInput(ci)
-    return c.Insert()
+    return _try_insert(c, selected_object, report)
 
 
 @log_function_call

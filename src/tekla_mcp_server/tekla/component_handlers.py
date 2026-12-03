@@ -16,6 +16,7 @@ from tekla_mcp_server.utils import log_function_call
 if TYPE_CHECKING:
     from tekla_mcp_server.models import BaseComponent
     from tekla_mcp_server.tekla.loader import BooleanPart, ModelObject
+    from tekla_mcp_server.tekla.utils import InsertReport
 
 
 HANDLERS: dict[str, type] = {}
@@ -222,6 +223,7 @@ class LiftingAnchorsHandler:
         selected_object: "ModelObject",
         initial_count: int,
         context: dict[str, Any],
+        report: "InsertReport | None" = None,
     ) -> int:
         """
         Post-process hook: handles additional anchor insertion for 4-anchor config and creates recesses.
@@ -231,6 +233,7 @@ class LiftingAnchorsHandler:
             selected_object: Target Tekla object
             initial_count: Initial count of inserted components
             context: Context from pre_process
+            report: Collects refused and childless inserts
 
         Returns:
             Total count of inserted components
@@ -251,7 +254,7 @@ class LiftingAnchorsHandler:
                 "DistFromPartFinish": distance_from_end + double_anchor_spacing,
             }
             component.update_properties(updated_properties)
-            counter += int(insert_component(selected_object, component))
+            counter += int(insert_component(selected_object, component, report))
             logger.debug("Inserted additional anchors for 4-anchor configuration. Total: %s", counter)
 
         # Recesses are made for the anchors' own cuts on the part. With no anchor inserted, those
