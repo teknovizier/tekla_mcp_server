@@ -36,7 +36,7 @@ from tekla_mcp_server.providers import (
 
 
 class ReadOnlyToolFilter(Transform):
-    """Shows only tools marked as read-only to the LLM.
+    """Allows only tools marked as read-only, hiding them from the listing and refusing direct calls.
 
     A tool with no annotations (or readOnlyHint unset) is hidden, so a
     tool that someone forgets to annotate never silently leaks into read-only mode.
@@ -53,6 +53,23 @@ class ReadOnlyToolFilter(Transform):
             Read-only tools
         """
         return [t for t in tools if t.annotations and t.annotations.read_only_hint]
+
+    async def get_tool(self, name, call_next, *, version=None):
+        """
+        Refuse tools that are not read-only when they are called by name.
+
+        Args:
+            name: Requested tool name
+            call_next: Resolver of the next transform
+            version: Optional version filter
+
+        Returns:
+            The tool if it is read-only, None otherwise
+        """
+        tool = await call_next(name, version=version)
+        if tool is None or not (tool.annotations and tool.annotations.read_only_hint):
+            return None
+        return tool
 
 
 mcp = FastMCP("Tekla MCP Server")
