@@ -428,7 +428,12 @@ def set_drawings_properties(
     title1: Annotated[str | None, Field(description="First drawing title")] = None,
     title2: Annotated[str | None, Field(description="Second drawing title")] = None,
     title3: Annotated[str | None, Field(description="Third drawing title")] = None,
-    user_properties: Annotated[dict[str, Any], Field(description="Dictionary of user-defined attribute names and values")] = {},
+    user_properties: Annotated[
+        dict[str, Any],
+        Field(
+            description="Dictionary of user-defined attribute names (up to 19 characters) and values. Pass numbers for number UDAs and strings for text UDAs. An option list UDA takes the 0-based index of its entry"
+        ),
+    ] = {},
 ) -> ToolResult:
     """
     Sets properties and user-defined attributes (UDAs) on drawings by their marks.

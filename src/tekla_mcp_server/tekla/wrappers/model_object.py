@@ -16,6 +16,7 @@ from tekla_mcp_server.config import get_config, get_tolerance
 from tekla_mcp_server.geometry import FloatArray, polyline_sample_points
 from tekla_mcp_server.init import logger
 from tekla_mcp_server.models import AssemblySnapshot, NumberingSeries, PartSnapshot, ReinforcementSnapshot, BeamType, OffsetInput, PointInput, PositionInput
+from tekla_mcp_server.uda import Uda
 from tekla_mcp_server.utils import find_bolt_catalog_error, validate_property_type
 from tekla_mcp_server.tekla.interop import to_array_list
 
@@ -671,22 +672,29 @@ class TeklaModelObject:
 
         return value
 
-    def set_user_property(self, property_name: str, property_value: str | int | float) -> bool:
+    def set_user_property(self, property_name: str, property_value: str | int | float, *, verify: bool = True) -> bool:
         """
         Sets a user property for a given Tekla model object.
+
+        Tekla returns True even when it stores something else, so with `verify` the name and
+        text are checked, the stored value is read back and a mismatch is undone.
 
         Args:
             property_name: UDA name
             property_value: Value to set
+            verify: Check the value before and after writing it
 
         Returns:
             True if set
 
         Raises:
             TypeError: If the provided property type is not str, int, or float.
+            ValueError: If `verify` finds the value cannot be stored as given.
         """
         validate_property_type(type(property_value))
-        return self.model_object.SetUserProperty(property_name, property_value)
+        if not verify:
+            return self.model_object.SetUserProperty(property_name, property_value)
+        return Uda(self.model_object.GetUserProperty, self.model_object.SetUserProperty).write(property_name, property_value)
 
     def get_all_user_properties(self) -> dict[str, str | int | float]:
         """

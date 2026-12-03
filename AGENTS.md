@@ -26,6 +26,7 @@ Failures CI cannot catch (silent, delayed or Tekla-behavioral):
 - **Work plane**: to work in an object's local coordinates, save the current plane, set the local one, then restore it in a `finally` (`GetWorkPlaneHandler().GetCurrentTransformationPlane()` / `SetCurrentTransformationPlane(...)`). Leaving it changed corrupts later geometry.
 - **CI-enforced invariants** (pure-AST unit tests that fail the PR): `test_tool_annotations.py` requires every `@<provider>.tool` to pass `annotations` with a boolean `readOnlyHint` (and a boolean `destructiveHint` when not read-only), `test_docs_reference_parity.py` requires `docs/reference.md` to list exactly the tools and resources in code. Both scan only `providers/*_provider.py` (resources: only `resources_provider.py`), so a tool or resource defined elsewhere evades both checks.
 - **`readOnlyHint` is security-critical**: read-only mode (`ReadOnlyToolFilter`) only filters tool visibility - there is no runtime write-block, and CI checks the hint is present, not correct. A mutating tool mislabeled `readOnlyHint: True` will run in read-only mode. Only human review catches a wrong hint.
+- **`SetUserProperty` returns `True` when Tekla stored something else**: it cuts UDA names at 19 characters (longer names with the same start merge into one UDA), text values at 255 characters (measured on Tekla 2026) and converts text to the Windows code page of the machine, replacing characters outside it with a look-alike or `?` (measured on a cp1251 machine: `ÅÄÖ` was stored as `AAO`, and two names that differed only in such characters became one UDA). An option list UDA stores the 0-based index of its entry, so its label as text shows blank and this is not detected. Never call `SetUserProperty` directly, use `set_user_property` of the wrappers (the `Uda` class in `uda.py`), which checks the name and text, reads the value back and restores the previous value on a mismatch.
 - **Logging uses lazy `%`-args**: in `logger.*` calls use `logger.info("x=%s", x)`, never f-strings (defers formatting, this is the one place f-strings are not used).
 
 ---
@@ -101,6 +102,7 @@ tekla_mcp_server/
 │   ├── init.py                          # Logger and DLL loading
 │   ├── mcp_server.py                    # Main server entrypoint
 │   ├── models.py                        # Data models and enums
+│   ├── uda.py                           # `Uda` class: checked UDA writes (no Tekla import)
 │   ├── utils.py                         # Shared decorators and utilities
 │   ├── providers/
 │   │   ├── components_provider.py       # put/get/modify/remove_components
