@@ -64,6 +64,25 @@ class TestLiftingAnchorsHandler:
         with pytest.raises(ValueError, match="too short"):
             handler.calculate_anchor_placement(900.0, 1000.0, 500.0, 4)
 
+    @pytest.mark.parametrize("number_of_anchors", [2, 4])
+    @pytest.mark.parametrize("cog_x", [1000.0, 5000.0])
+    def test_calculate_anchor_placement_off_center_cog_keeps_edge_distance(self, handler, cog_x, number_of_anchors):
+        """An off-center COG must never give a distance below the minimum edge distance."""
+        start, end, _ = handler.calculate_anchor_placement(300.0, 6000.0, cog_x, number_of_anchors)
+        assert start >= 300.0
+        assert end >= 300.0
+
+    @pytest.mark.parametrize("number_of_anchors", [2, 4])
+    def test_calculate_anchor_placement_centered_cog_with_float_noise_is_symmetric(self, handler, number_of_anchors):
+        """Float noise in the COG must not shift one side by a whole rounding step."""
+        start, end, _ = handler.calculate_anchor_placement(360.0, 8000.0, 4000.0000000000005, number_of_anchors)
+        assert start == end
+
+    def test_calculate_anchor_placement_off_center_cog_too_short(self, handler):
+        """Clamping both sides can leave no room between the anchors - should raise ValueError."""
+        with pytest.raises(ValueError, match="too short"):
+            handler.calculate_anchor_placement(900.0, 2000.0, 100.0, 2)
+
 
 class TestHandlerRegistry:
     def test_get_returns_handler_for_lifting_anchor(self):

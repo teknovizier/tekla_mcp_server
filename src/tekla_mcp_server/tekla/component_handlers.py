@@ -470,10 +470,15 @@ class LiftingAnchorsHandler:
         rounding_multiple = 5
 
         distance_from_cog = element_length / 4
-        distance_from_start: float = math.floor((cog_x - distance_from_cog) / rounding_multiple) * rounding_multiple
-        distance_from_end: float = math.floor((element_length - cog_x - distance_from_cog) / rounding_multiple) * rounding_multiple
+        # Round away float noise from the COG transform
+        distance_from_start: float = math.floor(round(cog_x - distance_from_cog, 6) / rounding_multiple) * rounding_multiple
+        distance_from_end: float = math.floor(round(element_length - cog_x - distance_from_cog, 6) / rounding_multiple) * rounding_multiple
 
-        required_length = distance_from_start + 2 * distance_from_cog + distance_from_end
+        # Off-center COG can push a distance below the edge limit or negative, so clamp each side independently
+        min_distance = math.ceil(min_edge_distance / rounding_multiple) * rounding_multiple
+        distance_from_start = max(distance_from_start, min_distance)
+        distance_from_end = max(distance_from_end, min_distance)
+
         double_anchor_spacing = min_edge_distance
 
         if number_of_anchors == 4:
@@ -488,22 +493,18 @@ class LiftingAnchorsHandler:
             if distance_from_end - double_anchor_spacing / 2 > min_edge_distance:
                 distance_from_end -= double_anchor_spacing / 2
 
-            required_length = distance_from_start + double_anchor_spacing * 3 + distance_from_end
-
-        if required_length > element_length:
+        # Gap between the innermost anchors must still fit the spacing
+        gap = element_length - distance_from_start - distance_from_end
+        if number_of_anchors == 4:
+            gap -= 2 * double_anchor_spacing
+        if gap < double_anchor_spacing:
             logger.debug(
-                "Required anchor distances exceed element length: element_length=%s, required_length=%s. Adjusting distances.",
+                "Anchor distances do not fit the element: element_length=%s, start=%s, end=%s, spacing=%s",
                 element_length,
-                required_length,
+                distance_from_start,
+                distance_from_end,
+                double_anchor_spacing,
             )
-            while distance_from_start < min_edge_distance and distance_from_end < min_edge_distance:
-                distance_from_start += rounding_multiple
-                distance_from_end += rounding_multiple
-
-                gap = element_length - distance_from_start - distance_from_end
-                if number_of_anchors == 4:
-                    gap -= 2 * double_anchor_spacing
-                if gap < double_anchor_spacing:
-                    raise ValueError("Cannot place the anchors in the wall while keeping all the required distances. The element is too short.")
+            raise ValueError("Cannot place the anchors in the wall while keeping all the required distances. The element is too short.")
 
         return distance_from_start, distance_from_end, double_anchor_spacing
