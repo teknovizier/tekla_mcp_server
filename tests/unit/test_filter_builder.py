@@ -416,7 +416,7 @@ class TestBuildFilterExpressionAttributes:
     )
     def test_attribute_kind_follows_value(self, value, extra, kind):
         op = "Is Equal"
-        assert _build({"attribute": "MY_UDA", "op": op, "value": value, **extra})[1]["kind"] == kind
+        assert _build({"attribute": "MY_UDA", "op": op, "value": value, **extra})[-1]["kind"] == kind
 
     def test_attribute_name_is_used_as_given(self):
         condition = list(_expression({"attribute": "MCP_TEST_UDA", "category": "assembly", "op": "Contains", "value": "x"}))[1]
@@ -596,7 +596,70 @@ class TestQuoting:
             ("NOSPACE", "NOSPACE"),
             ("TAB\tSEP", '"TAB\tSEP"'),
             ("BRW*[1234567]-12*", "BRW*[1234567]-12*"),
+            ("|", '"|"'),
+            ("A|B", '"A|B"'),
         ],
     )
     def test_values_with_spaces_are_quoted(self, value, expected):
         assert _build(_cond("part.name", "Is Equal", value))[1]["value"] == expected
+
+
+class TestUnsetAttributeGuard:
+    @pytest.mark.parametrize("op", ["Is Not Equal", "Not Contains", "Not Starts With", "Not Ends With"])
+    def test_negative_text_operator_requires_a_value(self, op):
+        items = _build({"attribute": "MY_UDA", "op": op, "value": "x"})
+        guard, condition = items[1], items[2]
+        assert (guard["op"], guard["value"], guard["join"]) == ("IS_NOT_EQUAL", "", "BOOLEAN_AND")
+        assert (condition["op"], condition["value"]) == (STRING_MATCH_TYPE_MAPPING[StringMatchType(op)].ToString(), "x")
+
+    def test_number_is_not_equal_is_guarded_as_text(self):
+        # An unset number reads as 0 or a sentinel, so the guard reads the attribute as text
+        items = _build({"attribute": "MY_UDA", "op": "Is Not Equal", "value": 5})
+        assert (items[1]["kind"], items[1]["op"], items[1]["value"]) == ("string", "IS_NOT_EQUAL", "")
+        assert (items[2]["kind"], items[2]["value"]) == ("numeric", "5")
+
+    @pytest.mark.parametrize("value", ["x", ["x", "y"], 5, [1, 2]])
+    def test_guard_is_added_once_for_list_values(self, value):
+        assert len(_build({"attribute": "MY_UDA", "op": "Is Not Equal", "value": value})) == 3
+
+    def test_guard_uses_the_category_of_the_attribute(self):
+        items = _describe(_expression({"attribute": "MY_UDA", "category": "assembly", "op": "Is Not Equal", "value": "x"}))
+        assert items[1]["left"] == items[2]["left"] == "Assembly.CustomString"
+
+    @pytest.mark.parametrize("op", ["Is Equal", "Contains", "Starts With"])
+    def test_positive_operator_has_no_guard(self, op):
+        assert len(_build({"attribute": "MY_UDA", "op": op, "value": "x"})) == 2
+
+    @pytest.mark.parametrize("op", ["Is Equal", "Is Not Equal", "Smaller Than", "Smaller Or Equal", "Greater Than", "Greater Or Equal"])
+    def test_every_number_comparison_requires_a_value(self, op):
+        # An unset number reads as a huge value, so even 'Greater Than' would match it
+        items = _build({"attribute": "MY_UDA", "op": op, "value": 5})
+        assert len(items) == 3
+        assert (items[1]["kind"], items[1]["op"], items[1]["value"]) == ("string", "IS_NOT_EQUAL", "")
+
+    @pytest.mark.parametrize("op,value", [("Is Not Equal", "x"), ("Is Equal", 5), ("Greater Than", 5)])
+    def test_report_property_has_no_guard(self, op, value):
+        # An unset report property reads as 0, no guard can tell it apart
+        assert len(_build({"attribute": "MY_PROP", "category": "template", "op": op, "value": value})) == 2
+
+    @pytest.mark.parametrize("extra,value", [({"type": "date"}, "2026-01-31"), ({}, True)])
+    def test_date_and_boolean_have_no_guard(self, extra, value):
+        assert len(_build({"attribute": "MY_UDA", "op": "Is Not Equal", "value": value, **extra})) == 2
+
+    def test_field_condition_has_no_guard(self):
+        assert len(_build(_cond("part.name", "Is Not Equal", "x"))) == 2
+
+    def test_guard_stays_inside_the_chain_of_its_condition(self):
+        tree = {"any": [{"attribute": "A", "op": "Is Not Equal", "value": "x"}, {"field": "part.name", "op": "Is Equal", "value": "N"}]}
+        joins = [item["join"] for item in _describe(build_filter_expression(FilterGroup.model_validate(tree), ["part"]))]
+        # type AND guard AND condition OR type AND name
+        assert joins == ["BOOLEAN_AND", "BOOLEAN_AND", "BOOLEAN_OR", "BOOLEAN_AND", "BOOLEAN_AND"]
+
+    def test_guard_adds_no_bracket_level(self):
+        tree = {
+            "all": [
+                {"any": [{"attribute": "A", "op": "Is Not Equal", "value": "x"}, {"field": "part.name", "op": "Is Equal", "value": "N"}]},
+                {"field": "part.profile", "op": "Is Equal", "value": "P"},
+            ]
+        }
+        assert build_filter_expression(FilterGroup.model_validate(tree), ["part"]) is not None
