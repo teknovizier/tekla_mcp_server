@@ -4,6 +4,7 @@ Module for Tekla DrawingHandler wrapper.
 
 from __future__ import annotations
 
+from tekla_mcp_server.init import logger
 from tekla_mcp_server.tekla.loader import ContainerView, DrawingHandler, DrawingObject, DrawingView
 from tekla_mcp_server.tekla.interop import to_array_list
 
@@ -79,7 +80,14 @@ class TeklaDrawingHandler:
         Returns:
             True on success
         """
-        return self._handler.SetActiveDrawing(drawing.drawing)
+        try:
+            return self._handler.SetActiveDrawing(drawing.drawing)
+        except Exception as e:
+            active = self._handler.GetActiveDrawing()
+            if active is not None and active.GetIdentifier().Equals(drawing.drawing.GetIdentifier()):
+                logger.warning("SetActiveDrawing raised but the drawing is open: %s", e)
+                return True
+            raise
 
     def close_active_drawing(self, save: bool = True) -> bool:
         """
