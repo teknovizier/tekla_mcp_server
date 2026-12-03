@@ -4,6 +4,8 @@ Functional tests for modeling_provider.
 Tests beam, column, and panel placement operations.
 """
 
+import sys
+
 import pytest
 
 from tekla_mcp_server.providers.modeling_provider import place_beams, place_columns, place_panels, place_slabs, delete_elements, move_elements, copy_elements, place_grid, create_phase
@@ -12,7 +14,7 @@ from tekla_mcp_server.models import BeamInput, ColumnInput, FilterCondition, Pan
 from tekla_mcp_server.tekla.filter_builder import build_filter_expression
 from tekla_mcp_server.tekla.wrappers.model import TeklaModel
 from tekla_mcp_server.tekla.wrappers.model_object import wrap_model_object, TeklaAssembly
-from tekla_mcp_server.tekla.loader import Beam, BooleanPart, BoltXYList, Fitting, Point, Polygon, SingleRebar, Vector, Weld
+from tekla_mcp_server.tekla.loader import Beam, BooleanPart, BoltXYList, ContourPlate, Fitting, Point, Polygon, SingleRebar, Vector, Weld
 
 
 _TEST_PHASE_MIN_NUMBER = 9900
@@ -701,3 +703,341 @@ def test_create_phase_duplicate_returns_error():
     result = create_phase(phase_number=9903)
     assert result.structured_content["status"] == "error"
     assert "already exists" in result.structured_content["message"]
+
+
+# Work plane handling of the place, move and copy tools ---
+# name -> (origin, local X axis, local Y axis), all in global coordinates
+_PLANES = {
+    "global": ((0, 0, 0), (1, 0, 0), (0, 1, 0)),
+    "translated": ((1000, 2000, 500), (1, 0, 0), (0, 1, 0)),
+    "rotated_90": ((3000, 1000, 0), (0, 1, 0), (-1, 0, 0)),
+    "rotated_45": ((500, -700, 250), (0.7071067811865476, 0.7071067811865476, 0), (-0.7071067811865476, 0.7071067811865476, 0)),
+    "vertical": ((200, 4000, 100), (1, 0, 0), (0, 0, 1)),
+}
+
+_WORK_PLANES = ["global", "current"]
+
+# Local points of each placed kind, the first one is where the element starts
+_PLACE_POINTS = {
+    "beam": [(100.0, 200.0, 300.0), (1100.0, 200.0, 300.0)],
+    "column": [(100.0, 200.0, 300.0), (100.0, 200.0, 3300.0)],
+    "panel": [(100.0, 200.0, 300.0), (3100.0, 200.0, 300.0)],
+    "slab": [(100.0, 200.0, 300.0), (2100.0, 200.0, 300.0), (2100.0, 2200.0, 300.0), (100.0, 2200.0, 300.0)],
+}
+_DISPLACEMENT = (100.0, 200.0, 300.0)
+
+
+def _cross(a, b):
+    return (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
+
+
+def _local_to_global(plane, local):
+    """Convert a local point to global coordinates for a _PLANES entry."""
+    origin, ax, ay = plane
+    az = _cross(ax, ay)
+    return tuple(origin[i] + local[0] * ax[i] + local[1] * ay[i] + local[2] * az[i] for i in range(3))
+
+
+def _expected_shift(plane, work_plane, displacement):
+    """Return the global displacement that a tool call with the given work_plane must produce."""
+    if work_plane == "global":
+        return displacement
+    moved = _local_to_global(plane, displacement)
+    return tuple(moved[i] - plane[0][i] for i in range(3))
+
+
+def _expected_points(plane, work_plane, local_points):
+    """Return the global points a tool call with the given work_plane must produce."""
+    return list(local_points) if work_plane == "global" else [_local_to_global(plane, p) for p in local_points]
+
+
+def _shifted(points, shift):
+    return [tuple(c + s for c, s in zip(p, shift)) for p in points]
+
+
+def _tuple(point):
+    return (point.X, point.Y, point.Z)
+
+
+def _assert_points(got, want):
+    """Compare two lists of points with a tolerance of half a millimetre."""
+    assert len(got) == len(want)
+    for g, w in zip(got, want):
+        assert g == pytest.approx(w, abs=0.5)
+
+
+def _plane_origin(handler):
+    """Return the origin of the current work plane in global coordinates."""
+    return _tuple(handler.GetCurrentTransformationPlane().TransformationMatrixToGlobal.Transform(Point(0, 0, 0)))
+
+
+@pytest.fixture
+def set_plane():
+    """Fixture: factory that sets a work plane from a _PLANES entry, restoring the global plane afterwards."""
+    from tekla_mcp_server.tekla.loader import CoordinateSystem, TransformationPlane
+
+    handler = TeklaModel().model.GetWorkPlaneHandler()
+
+    def _set(plane):
+        origin, ax, ay = plane
+        handler.SetCurrentTransformationPlane(TransformationPlane(CoordinateSystem(Point(*origin), Vector(*ax), Vector(*ay))))
+        assert _plane_origin(handler) == pytest.approx(origin, abs=0.5)
+        return handler
+
+    yield _set
+    handler.SetCurrentTransformationPlane(TransformationPlane())
+
+
+def _in_global(handler, read):
+    """Run `read` in the global work plane and restore the plane that was set."""
+    from tekla_mcp_server.tekla.loader import TransformationPlane
+
+    saved = handler.GetCurrentTransformationPlane()
+    try:
+        handler.SetCurrentTransformationPlane(TransformationPlane())
+        return read()
+    finally:
+        handler.SetCurrentTransformationPlane(saved)
+
+
+def _snapshot(handler, obj):
+    """Return the defining points of a model object in global coordinates."""
+
+    def read():
+        # Re-read the object from the model, a Python-side instance keeps stale data
+        obj.Select()
+        if isinstance(obj, Beam):
+            return [_tuple(obj.StartPoint), _tuple(obj.EndPoint)]
+        if isinstance(obj, ContourPlate):
+            return [_tuple(p) for p in obj.Contour.ContourPoints]
+        if isinstance(obj, SingleRebar):
+            return [_tuple(p) for p in obj.Polygon.Points]
+        if isinstance(obj, BooleanPart):
+            return [_tuple(obj.OperativePart.StartPoint), _tuple(obj.OperativePart.EndPoint)]
+        if isinstance(obj, BoltXYList):
+            return [_tuple(obj.FirstPosition), _tuple(obj.SecondPosition)]
+        raise TypeError(f"Unsupported object {type(obj)}")
+
+    return _in_global(handler, read)
+
+
+def _snapshots_by_name(handler, name):
+    """Return the sorted snapshots of all parts with the given name."""
+    from tekla_mcp_server.models import StringMatchType
+    from tekla_mcp_server.tekla.loader import BinaryFilterExpressionCollection, PartFilterExpressions, ObjectFilterExpressions, TeklaStructuresDatabaseTypeEnum
+    from tekla_mcp_server.tekla.filter_builder import add_filter
+
+    filter_collection = BinaryFilterExpressionCollection()
+    add_filter(filter_collection, ObjectFilterExpressions.Type(), TeklaStructuresDatabaseTypeEnum.PART)
+    add_filter(filter_collection, PartFilterExpressions.Name(), name, StringMatchType.IS_EQUAL)
+    return sorted(_snapshot(handler, obj) for obj in TeklaModel().get_objects_by_filter(filter_collection))
+
+
+def _point_input(p):
+    return PointInput(x=p[0], y=p[1], z=p[2])
+
+
+def _place(kind, points, work_plane="global"):
+    """Place one element of the given kind through its tool and return the tool result."""
+    if kind == "beam":
+        beam = BeamInput(start_point=_point_input(points[0]), end_point=_point_input(points[1]), profile="300*600", material="C30/37", tekla_class=11, name="MCP_TEST_BEAM")
+        return place_beams(beams=[beam], work_plane=work_plane)
+    if kind == "column":
+        column = ColumnInput(base_point=_point_input(points[0]), height=points[1][2] - points[0][2], profile="400*400", material="C30/37", tekla_class=10, name="MCP_TEST_COLUMN")
+        return place_columns(columns=[column], work_plane=work_plane)
+    if kind == "panel":
+        panel = PanelInput(start_point=_point_input(points[0]), end_point=_point_input(points[1]), profile="3000*200", material="C30/37", tekla_class=1, name="MCP_TEST_PANEL")
+        return place_panels(panels=[panel], work_plane=work_plane)
+    slab = SlabInput(points=[_point_input(p) for p in points], profile="200", material="C30/37", tekla_class=9, name="MCP_TEST_SLAB")
+    return place_slabs(slabs=[slab], work_plane=work_plane)
+
+
+def _place_in_global(handler, kind, points):
+    """Place an element while the global plane is active, whatever plane the test set, and return the Tekla object."""
+    result = _in_global(handler, lambda: _place(kind, points)).structured_content
+    assert result["success"] is True
+    return TeklaModel().get_objects_by_guid([result["results"][0]["guid"]])[0]
+
+
+@pytest.mark.parametrize("work_plane", _WORK_PLANES)
+@pytest.mark.parametrize("plane_name", list(_PLANES))
+@pytest.mark.parametrize("kind", list(_PLACE_POINTS))
+def test_place_in_each_plane(kind, plane_name, work_plane, set_plane):
+    """Every point of a placed element is read in the plane the mode names, and the plane is left as it was."""
+    plane = _PLANES[plane_name]
+    handler = set_plane(plane)
+    result = _place(kind, _PLACE_POINTS[kind], work_plane).structured_content
+    assert result["success"] is True
+    obj = TeklaModel().get_objects_by_guid([result["results"][0]["guid"]])[0]
+    _assert_points(_snapshot(handler, obj), _expected_points(plane, work_plane, _PLACE_POINTS[kind]))
+    assert _plane_origin(handler) == pytest.approx(plane[0], abs=0.5)
+
+
+@pytest.mark.parametrize("copy", [False, True], ids=["move", "copy"])
+@pytest.mark.parametrize("work_plane", _WORK_PLANES)
+@pytest.mark.parametrize("plane_name", list(_PLANES))
+def test_move_copy_in_each_plane(plane_name, work_plane, copy, set_plane):
+    """A displacement on all three axes shifts both ends of the beam by the global or the local vector."""
+    plane = _PLANES[plane_name]
+    handler = set_plane(plane)
+    TeklaModel.select_objects([_place_in_global(handler, "beam", _PLACE_POINTS["beam"])])
+
+    result = (copy_elements if copy else move_elements)(dx=_DISPLACEMENT[0], dy=_DISPLACEMENT[1], dz=_DISPLACEMENT[2], work_plane=work_plane)
+    assert result.structured_content["success"] is True
+    assert _plane_origin(handler) == pytest.approx(plane[0], abs=0.5)
+
+    moved = _shifted(_PLACE_POINTS["beam"], _expected_shift(plane, work_plane, _DISPLACEMENT))
+    snapshots = _snapshots_by_name(handler, "MCP_TEST_BEAM")
+    # A copy leaves the original in place, the moved or copied beam is the other one
+    expected = sorted([moved, _PLACE_POINTS["beam"]] if copy else [moved])
+    assert len(snapshots) == len(expected)
+    for got, want in zip(snapshots, expected):
+        _assert_points(got, want)
+
+
+@pytest.mark.parametrize("work_plane", _WORK_PLANES)
+def test_move_slab_in_rotated_plane(work_plane, set_plane):
+    """All contour points of a slab shift by the same vector in a 45 degree plane."""
+    plane = _PLANES["rotated_45"]
+    handler = set_plane(plane)
+    obj = _place_in_global(handler, "slab", _PLACE_POINTS["slab"])
+    TeklaModel.select_objects([obj])
+
+    assert move_elements(dx=_DISPLACEMENT[0], dy=_DISPLACEMENT[1], dz=_DISPLACEMENT[2], work_plane=work_plane).structured_content["success"] is True
+
+    _assert_points(_snapshot(handler, obj), _shifted(_PLACE_POINTS["slab"], _expected_shift(plane, work_plane, _DISPLACEMENT)))
+
+
+@pytest.mark.parametrize("work_plane", _WORK_PLANES)
+def test_move_several_selected_parts_in_rotated_plane(work_plane, set_plane):
+    """Every selected part is displaced by the same vector in a 45 degree plane."""
+    plane = _PLANES["rotated_45"]
+    handler = set_plane(plane)
+    originals = [[(0.0, 0.0, 0.0), (2000.0, 0.0, 0.0)], [(5000.0, 0.0, 0.0), (7000.0, 0.0, 0.0)]]
+    objs = [_place_in_global(handler, "beam", points) for points in originals]
+    TeklaModel.select_objects(objs)
+
+    assert move_elements(dx=1000.0, work_plane=work_plane).structured_content["succeeded"] == 2
+
+    shift = _expected_shift(plane, work_plane, (1000.0, 0.0, 0.0))
+    for obj, original in zip(objs, originals):
+        _assert_points(_snapshot(handler, obj), _shifted(original, shift))
+
+
+def _add_rebar_and_cut(host):
+    """Insert a rebar and a cut on a host beam running from (0, 0, 0) to (2000, 0, 0)."""
+    rebar = SingleRebar()
+    rebar.Father = host
+    polygon = Polygon()
+    for x in (100, 1900):
+        polygon.Points.Add(Point(x, 0, -200))
+    rebar.Polygon = polygon
+    rebar.Name, rebar.Size, rebar.Grade, rebar.Class = "MCP_TEST_BAR", "12", "B500B", 2
+    assert rebar.Insert()
+    cutter = Beam()
+    cutter.StartPoint, cutter.EndPoint = Point(900, 0, -400), Point(1100, 0, -400)
+    cutter.Profile.ProfileString, cutter.Class = "200*200", BooleanPart.BooleanOperativeClassName
+    assert cutter.Insert()
+    cut = BooleanPart()
+    cut.Father = host
+    cut.SetOperativePart(cutter)
+    cut.Type = BooleanPart.BooleanTypeEnum.BOOLEAN_CUT
+    assert cut.Insert()
+    cutter.Delete()
+    TeklaModel().commit_changes()
+    return rebar, cut
+
+
+@pytest.mark.parametrize("work_plane", _WORK_PLANES)
+@pytest.mark.parametrize("plane_name", ["rotated_45", "vertical"])
+def test_carried_rebar_and_cut_in_each_plane(plane_name, work_plane, set_plane):
+    """A rebar and a cut selected with their father part go along with it once, shifted by the vector of the work plane."""
+    plane = _PLANES[plane_name]
+    handler = set_plane(plane)
+    host = _place_in_global(handler, "beam", [(0.0, 0.0, 0.0), (2000.0, 0.0, 0.0)])
+    rebar, cut = _in_global(handler, lambda: _add_rebar_and_cut(host))
+    objs = {"host": host, "rebar": rebar, "cut": cut}
+    before = {name: _snapshot(handler, obj) for name, obj in objs.items()}
+    TeklaModel.select_objects([rebar, cut, host])
+
+    result = move_elements(dx=_DISPLACEMENT[0], dy=_DISPLACEMENT[1], dz=_DISPLACEMENT[2], work_plane=work_plane).structured_content
+
+    assert (result["total"], result["succeeded"]) == (1, 1)
+    assert "2 more went along with their parts" in result["message"]
+    shift = _expected_shift(plane, work_plane, _DISPLACEMENT)
+    for name, obj in objs.items():
+        _assert_points(_snapshot(handler, obj), _shifted(before[name], shift))
+
+
+def _add_weld_and_bolt(main, secondary):
+    """Weld two parts and bolt them together, with the parts placed along global X."""
+    weld = Weld()
+    weld.MainObject, weld.SecondaryObject, weld.ShopWeld = main, secondary, True
+    assert weld.Insert()
+    bolt = BoltXYList()
+    bolt.PartToBoltTo, bolt.PartToBeBolted = main, secondary
+    bolt.FirstPosition, bolt.SecondPosition = Point(500, 0, 0), Point(800, 0, 0)
+    bolt.AddBoltDistX(0)
+    bolt.AddBoltDistY(0)
+    bolt.BoltSize, bolt.BoltStandard, bolt.Bolt = 20, "7990", False
+    assert bolt.Insert()
+    TeklaModel().commit_changes()
+    return bolt
+
+
+@pytest.mark.parametrize("work_plane", _WORK_PLANES)
+@pytest.mark.parametrize("plane_name", ["rotated_45", "vertical"])
+def test_carried_weld_and_joint_bolt_in_each_plane(plane_name, work_plane, set_plane):
+    """The bolt group joining two moved parts goes along with them, shifted by the vector of the work plane."""
+    plane = _PLANES[plane_name]
+    handler = set_plane(plane)
+    main = _place_in_global(handler, "beam", [(0.0, 0.0, 0.0), (2000.0, 0.0, 0.0)])
+    secondary = _place_in_global(handler, "beam", [(0.0, 300.0, 0.0), (2000.0, 300.0, 0.0)])
+    bolt = _in_global(handler, lambda: _add_weld_and_bolt(main, secondary))
+    objs = {"main": main, "secondary": secondary, "bolt": bolt}
+    before = {name: _snapshot(handler, obj) for name, obj in objs.items()}
+    TeklaModel.select_objects([main.GetAssembly()])
+
+    result = move_elements(dx=_DISPLACEMENT[0], dy=_DISPLACEMENT[1], dz=_DISPLACEMENT[2], work_plane=work_plane).structured_content
+
+    assert (result["total"], result["succeeded"]) == (2, 2)
+    shift = _expected_shift(plane, work_plane, _DISPLACEMENT)
+    for name, obj in objs.items():
+        _assert_points(_snapshot(handler, obj), _shifted(before[name], shift))
+
+
+def test_plane_restored_when_move_fails(set_plane, monkeypatch):
+    """The work plane is restored even when the tool fails inside the global plane block."""
+    # The package attribute of the same name is the LocalProvider, so take the module itself
+    modeling_provider = sys.modules["tekla_mcp_server.providers.modeling_provider"]
+
+    plane = _PLANES["rotated_45"]
+    handler = set_plane(plane)
+    TeklaModel.select_objects([_place_in_global(handler, "beam", _PLACE_POINTS["beam"])])
+
+    def boom(_):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(modeling_provider, "wrap_model_objects", boom)
+    result = move_elements(dx=100.0)
+    assert result.structured_content["status"] == "error"
+    assert _plane_origin(handler) == pytest.approx(plane[0], abs=0.5)
+
+
+@pytest.mark.parametrize("tool", ["place", "move", "copy"])
+def test_unknown_work_plane_is_rejected(tool, set_plane):
+    """A work plane other than 'global' or 'current' gives an error and changes nothing."""
+    handler = set_plane(_PLANES["translated"])
+    obj = _place_in_global(handler, "beam", _PLACE_POINTS["beam"])
+    TeklaModel.select_objects([obj])
+    before = _snapshot(handler, obj)
+
+    if tool == "place":
+        beam = BeamInput(start_point=PointInput(x=0, y=0, z=0), end_point=PointInput(x=1000, y=0, z=0), profile="300*600", material="C30/37", tekla_class=11, name="MCP_TEST_BEAM")
+        result = place_beams(beams=[beam], work_plane="local")
+    else:
+        result = (move_elements if tool == "move" else copy_elements)(dx=100.0, work_plane="local")
+
+    assert result.structured_content["status"] == "error"
+    assert "work_plane" in result.structured_content["message"]
+    assert _snapshots_by_name(handler, "MCP_TEST_BEAM") == [before]

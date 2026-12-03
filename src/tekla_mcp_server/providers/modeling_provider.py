@@ -5,7 +5,7 @@ Provides tools for placing beams, columns, panels and managing elements.
 """
 
 import math
-from typing import Annotated, Any, Callable, TypeVar
+from typing import Annotated, Any, Callable, Literal, TypeVar
 from pydantic import Field
 
 from fastmcp.server.providers import LocalProvider
@@ -39,7 +39,7 @@ from tekla_mcp_server.tekla.wrappers.model_object import (
 )
 from tekla_mcp_server.tekla.wrappers.model import TeklaModel
 from tekla_mcp_server.tekla.loader import Grid, Connection, Operation, Phase, Point, Seam, Vector, ViewHandler
-from tekla_mcp_server.tekla.utils import get_active_views
+from tekla_mcp_server.tekla.utils import WorkPlaneScope, get_active_views
 
 
 modeling_provider = LocalProvider()
@@ -48,6 +48,12 @@ T = TypeVar("T", BeamInput, ColumnInput, PanelInput)
 
 # A grid coordinate in mm. NaN or infinity cannot be written into the grid string
 GridCoordinate = Annotated[float, Field(allow_inf_nan=False)]
+
+# Work plane the coordinates and displacements of a tool refer to
+WorkPlane = Annotated[
+    Literal["global", "current"],
+    Field(description="Work plane the coordinates refer to. 'global' (default) is the model's global coordinate system, 'current' is the work plane currently set in Tekla"),
+]
 
 
 def _collect_parts(obj: TeklaModelObject) -> list[TeklaModelObject]:
@@ -265,6 +271,7 @@ def _to_tool_result(
     succeeded: int,
     item_type: str,
     commit_success: bool,
+    plane_note: str = "",
 ) -> ToolResult:
     """
     Convert batch placement results to ToolResult.
@@ -275,6 +282,7 @@ def _to_tool_result(
         succeeded: Success count
         item_type: Element type for the message
         commit_success: Commit outcome
+        plane_note: Work plane restore note for the message
 
     Returns:
         Batch placement tool result
@@ -286,14 +294,14 @@ def _to_tool_result(
             succeeded=succeeded,
             failed=total - succeeded,
             results=results,
-            message=f"Placed {succeeded} of {total} {item_type}{_commit_failure_note(commit_success, f'placing {succeeded} {item_type}')}",
+            message=f"Placed {succeeded} of {total} {item_type}{_commit_failure_note(commit_success, f'placing {succeeded} {item_type}')}{plane_note}",
         ).model_dump(mode="json", exclude_none=True)
     )
 
 
 @modeling_provider.tool(tags={"modeling"}, annotations={"readOnlyHint": False, "destructiveHint": False})
 @mcp_handler(scope="tool")
-def place_beams(beams: Annotated[list[BeamInput], Field(description="List of beam definitions")] = []) -> ToolResult:
+def place_beams(beams: Annotated[list[BeamInput], Field(description="List of beam definitions")] = [], work_plane: WorkPlane = "global") -> ToolResult:
     """
     Places multiple beams in the Tekla model.
 
@@ -303,6 +311,7 @@ def place_beams(beams: Annotated[list[BeamInput], Field(description="List of bea
 
     ## COORDINATE SYSTEM
     X, Y = horizontal plane, Z = vertical (height, mm). Z+ is up.
+    Coordinates are in the global plane unless `work_plane` is 'current'.
 
     ## EXAMPLES
     ```json
@@ -322,29 +331,31 @@ def place_beams(beams: Annotated[list[BeamInput], Field(description="List of bea
     results: list[PlacementResult] = []
     succeeded = 0
 
-    for i, input_object in enumerate(beams):
-        try:
-            logger.debug("Placing beam %d/%d: profile=%s, material=%s, class=%d", i + 1, len(beams), input_object.profile, input_object.material, input_object.tekla_class)
-            success, result = _place_beam_element(
-                input_object,
-                lambda b: (b.start_point, b.end_point),
-                BeamType.BEAM,
-            )
-            if success:
-                succeeded += 1
-            results.append(result)
-        except Exception as e:
-            logger.exception("Failed to insert element: %s", str(e))
-            results.append(PlacementResult(success=False, message=str(e)))
+    plane_scope = WorkPlaneScope(model, work_plane)
+    with plane_scope:
+        for i, input_object in enumerate(beams):
+            try:
+                logger.debug("Placing beam %d/%d: profile=%s, material=%s, class=%d", i + 1, len(beams), input_object.profile, input_object.material, input_object.tekla_class)
+                success, result = _place_beam_element(
+                    input_object,
+                    lambda b: (b.start_point, b.end_point),
+                    BeamType.BEAM,
+                )
+                if success:
+                    succeeded += 1
+                results.append(result)
+            except Exception as e:
+                logger.exception("Failed to insert element: %s", str(e))
+                results.append(PlacementResult(success=False, message=str(e)))
 
     commit_success = model.commit_changes()
     logger.info("Placed %d of %d beams", succeeded, len(beams))
-    return _to_tool_result(results, len(beams), succeeded, "beams", commit_success)
+    return _to_tool_result(results, len(beams), succeeded, "beams", commit_success, plane_scope.failure_note)
 
 
 @modeling_provider.tool(tags={"modeling"}, annotations={"readOnlyHint": False, "destructiveHint": False})
 @mcp_handler(scope="tool")
-def place_columns(columns: Annotated[list[ColumnInput], Field(description="List of column definitions")] = []) -> ToolResult:
+def place_columns(columns: Annotated[list[ColumnInput], Field(description="List of column definitions")] = [], work_plane: WorkPlane = "global") -> ToolResult:
     """
     Places multiple columns in the Tekla model.
 
@@ -354,6 +365,7 @@ def place_columns(columns: Annotated[list[ColumnInput], Field(description="List 
 
     ## COORDINATE SYSTEM
     X, Y = horizontal plane, Z = vertical (height, mm). Z+ is up.
+    Coordinates are in the global plane unless `work_plane` is 'current'.
 
     ## EXAMPLES
     ```json
@@ -373,31 +385,39 @@ def place_columns(columns: Annotated[list[ColumnInput], Field(description="List 
     results: list[PlacementResult] = []
     succeeded = 0
 
-    for i, input_object in enumerate(columns):
-        try:
-            logger.debug(
-                "Placing column %d/%d: profile=%s, material=%s, class=%d, height=%.0f", i + 1, len(columns), input_object.profile, input_object.material, input_object.tekla_class, input_object.height
-            )
-            success, result = _place_beam_element(
-                input_object,
-                lambda c: (c.base_point, PointInput(x=c.base_point.x, y=c.base_point.y, z=c.base_point.z + c.height)),
-                BeamType.COLUMN,
-            )
-            if success:
-                succeeded += 1
-            results.append(result)
-        except Exception as e:
-            logger.exception("Failed to insert element: %s", str(e))
-            results.append(PlacementResult(success=False, message=str(e)))
+    plane_scope = WorkPlaneScope(model, work_plane)
+    with plane_scope:
+        for i, input_object in enumerate(columns):
+            try:
+                logger.debug(
+                    "Placing column %d/%d: profile=%s, material=%s, class=%d, height=%.0f",
+                    i + 1,
+                    len(columns),
+                    input_object.profile,
+                    input_object.material,
+                    input_object.tekla_class,
+                    input_object.height,
+                )
+                success, result = _place_beam_element(
+                    input_object,
+                    lambda c: (c.base_point, PointInput(x=c.base_point.x, y=c.base_point.y, z=c.base_point.z + c.height)),
+                    BeamType.COLUMN,
+                )
+                if success:
+                    succeeded += 1
+                results.append(result)
+            except Exception as e:
+                logger.exception("Failed to insert element: %s", str(e))
+                results.append(PlacementResult(success=False, message=str(e)))
 
     commit_success = model.commit_changes()
     logger.info("Placed %d of %d columns", succeeded, len(columns))
-    return _to_tool_result(results, len(columns), succeeded, "columns", commit_success)
+    return _to_tool_result(results, len(columns), succeeded, "columns", commit_success, plane_scope.failure_note)
 
 
 @modeling_provider.tool(tags={"modeling"}, annotations={"readOnlyHint": False, "destructiveHint": False})
 @mcp_handler(scope="tool")
-def place_panels(panels: Annotated[list[PanelInput], Field(description="List of wall panels definitions")] = []) -> ToolResult:
+def place_panels(panels: Annotated[list[PanelInput], Field(description="List of wall panels definitions")] = [], work_plane: WorkPlane = "global") -> ToolResult:
     """
     Places multiple wall panels in the Tekla model.
 
@@ -407,6 +427,7 @@ def place_panels(panels: Annotated[list[PanelInput], Field(description="List of 
 
     ## COORDINATE SYSTEM
     X, Y = horizontal plane, Z = vertical (height, mm). Z+ is up.
+    Coordinates are in the global plane unless `work_plane` is 'current'.
 
     ## EXAMPLES
     ```json
@@ -425,29 +446,31 @@ def place_panels(panels: Annotated[list[PanelInput], Field(description="List of 
     results: list[PlacementResult] = []
     succeeded = 0
 
-    for i, input_object in enumerate(panels):
-        try:
-            logger.debug("Placing panel %d/%d: profile=%s, material=%s, class=%d", i + 1, len(panels), input_object.profile, input_object.material, input_object.tekla_class)
-            success, result = _place_beam_element(
-                input_object,
-                lambda p: (p.start_point, p.end_point),
-                BeamType.PANEL,
-            )
-            if success:
-                succeeded += 1
-            results.append(result)
-        except Exception as e:
-            logger.exception("Failed to insert element: %s", str(e))
-            results.append(PlacementResult(success=False, message=str(e)))
+    plane_scope = WorkPlaneScope(model, work_plane)
+    with plane_scope:
+        for i, input_object in enumerate(panels):
+            try:
+                logger.debug("Placing panel %d/%d: profile=%s, material=%s, class=%d", i + 1, len(panels), input_object.profile, input_object.material, input_object.tekla_class)
+                success, result = _place_beam_element(
+                    input_object,
+                    lambda p: (p.start_point, p.end_point),
+                    BeamType.PANEL,
+                )
+                if success:
+                    succeeded += 1
+                results.append(result)
+            except Exception as e:
+                logger.exception("Failed to insert element: %s", str(e))
+                results.append(PlacementResult(success=False, message=str(e)))
 
     commit_success = model.commit_changes()
     logger.info("Placed %d of %d panels", succeeded, len(panels))
-    return _to_tool_result(results, len(panels), succeeded, "panels", commit_success)
+    return _to_tool_result(results, len(panels), succeeded, "panels", commit_success, plane_scope.failure_note)
 
 
 @modeling_provider.tool(tags={"modeling"}, annotations={"readOnlyHint": False, "destructiveHint": False})
 @mcp_handler(scope="tool")
-def place_slabs(slabs: Annotated[list[SlabInput], Field(description="List of slab definitions")] = []) -> ToolResult:
+def place_slabs(slabs: Annotated[list[SlabInput], Field(description="List of slab definitions")] = [], work_plane: WorkPlane = "global") -> ToolResult:
     """
     Places multiple slabs in the Tekla model.
 
@@ -458,6 +481,7 @@ def place_slabs(slabs: Annotated[list[SlabInput], Field(description="List of sla
 
     ## COORDINATE SYSTEM
     X, Y = horizontal plane, Z = vertical (height, mm). Z+ is up.
+    Coordinates are in the global plane unless `work_plane` is 'current'.
 
     ## EXAMPLES
     ```json
@@ -476,42 +500,50 @@ def place_slabs(slabs: Annotated[list[SlabInput], Field(description="List of sla
     results: list[PlacementResult] = []
     succeeded = 0
 
-    for i, input_object in enumerate(slabs):
-        try:
-            logger.debug(
-                "Placing slab %d/%d: profile=%s, material=%s, class=%d, points=%d", i + 1, len(slabs), input_object.profile, input_object.material, input_object.tekla_class, len(input_object.points)
-            )
-            if len(input_object.points) < 3:
-                results.append(PlacementResult(success=False, message="Slab requires at least 3 points"))
-                continue
+    plane_scope = WorkPlaneScope(model, work_plane)
+    with plane_scope:
+        for i, input_object in enumerate(slabs):
+            try:
+                logger.debug(
+                    "Placing slab %d/%d: profile=%s, material=%s, class=%d, points=%d",
+                    i + 1,
+                    len(slabs),
+                    input_object.profile,
+                    input_object.material,
+                    input_object.tekla_class,
+                    len(input_object.points),
+                )
+                if len(input_object.points) < 3:
+                    results.append(PlacementResult(success=False, message="Slab requires at least 3 points"))
+                    continue
 
-            part_number, assembly_number, name = _resolve_numbering_and_name(input_object)
+                part_number, assembly_number, name = _resolve_numbering_and_name(input_object)
 
-            tekla_obj = TeklaContourPlate.create(
-                points=input_object.points,
-                profile=input_object.profile,
-                material=input_object.material,
-                tekla_class=input_object.tekla_class,
-                name=name,
-                position=input_object.position,
-                part_number=part_number,
-                assembly_number=assembly_number,
-            )
-            if tekla_obj is not None:
-                succeeded += 1
-                results.append(PlacementResult(success=True, guid=tekla_obj.guid))
-            else:
-                results.append(PlacementResult(success=False, message="Insert() returned false"))
-        except Exception as e:
-            logger.exception("Failed to insert slab: %s", str(e))
-            results.append(PlacementResult(success=False, message=str(e)))
+                tekla_obj = TeklaContourPlate.create(
+                    points=input_object.points,
+                    profile=input_object.profile,
+                    material=input_object.material,
+                    tekla_class=input_object.tekla_class,
+                    name=name,
+                    position=input_object.position,
+                    part_number=part_number,
+                    assembly_number=assembly_number,
+                )
+                if tekla_obj is not None:
+                    succeeded += 1
+                    results.append(PlacementResult(success=True, guid=tekla_obj.guid))
+                else:
+                    results.append(PlacementResult(success=False, message="Insert() returned false"))
+            except Exception as e:
+                logger.exception("Failed to insert slab: %s", str(e))
+                results.append(PlacementResult(success=False, message=str(e)))
 
     commit_success = model.commit_changes()
     logger.info("Placed %d of %d slabs", succeeded, len(slabs))
-    return _to_tool_result(results, len(slabs), succeeded, "slabs", commit_success)
+    return _to_tool_result(results, len(slabs), succeeded, "slabs", commit_success, plane_scope.failure_note)
 
 
-def _move_or_copy_elements(dx: float, dy: float, dz: float, copy: bool) -> ToolResult:
+def _move_or_copy_elements(dx: float, dy: float, dz: float, copy: bool, work_plane: str = "global") -> ToolResult:
     """
     Move or copy the selected elements by a displacement.
 
@@ -520,6 +552,7 @@ def _move_or_copy_elements(dx: float, dy: float, dz: float, copy: bool) -> ToolR
         dy: Y displacement
         dz: Z displacement
         copy: Copy instead of move
+        work_plane: 'global' or 'current' work plane the displacement refers to
 
     Returns:
         Batch placement tool result
@@ -552,51 +585,53 @@ def _move_or_copy_elements(dx: float, dy: float, dz: float, copy: bool) -> ToolR
     # Children whose carrier part is selected, settled once it is known whether that part was moved
     children: list[TeklaModelObject] = []
 
-    for part in objects:
-        if part.id in handled_ids:
-            continue
-        handled_ids.add(part.id)
-        if _carrier_ids(part) & part_ids:
-            children.append(part)
-            continue
-        try:
-            # MoveObject returns False and CopyObject None on failure, neither raises
-            if copy:
-                done = Operation.CopyObject(part.model_object, move_vec) is not None
-            else:
-                done = bool(Operation.MoveObject(part.model_object, move_vec))
-        except Exception as e:
-            logger.exception("Failed to %s part %s: %s", op, part.guid, str(e))
-            results.append(PlacementResult(success=False, guid=part.guid, message=str(e)))
-            continue
-        if done:
-            succeeded += 1
-            moved_ids.add(part.id)
-            results.append(PlacementResult(success=True, guid=part.guid))
-        else:
-            logger.warning("Tekla refused to %s %s", op, part.guid)
-            results.append(PlacementResult(success=False, guid=part.guid, message=f"Tekla refused to {op} the object"))
-
-    # A child went along only if its carrier part was actually moved or copied
-    for child in children:
-        if _carrier_ids(child) & moved_ids:
-            carried += 1
-        else:
-            results.append(PlacementResult(success=False, guid=child.guid, message=f"Not {action.lower()}, as the part that carries it failed to {op}"))
-
-    if not copy:
-        for bolt in _joint_bolts(objects, moved_ids, handled_ids):
-            guid = bolt.Identifier.GUID.ToString()
+    plane_scope = WorkPlaneScope(model, work_plane)
+    with plane_scope:
+        for part in objects:
+            if part.id in handled_ids:
+                continue
+            handled_ids.add(part.id)
+            if _carrier_ids(part) & part_ids:
+                children.append(part)
+                continue
             try:
-                done = bool(Operation.MoveObject(bolt, move_vec))
-                error = "" if done else "Tekla refused to move it"
+                # MoveObject returns False and CopyObject None on failure, neither raises
+                if copy:
+                    done = Operation.CopyObject(part.model_object, move_vec) is not None
+                else:
+                    done = bool(Operation.MoveObject(part.model_object, move_vec))
             except Exception as e:
-                logger.exception("Failed to move bolt group %s joining moved parts: %s", guid, str(e))
-                done, error = False, str(e)
+                logger.exception("Failed to %s part %s: %s", op, part.guid, str(e))
+                results.append(PlacementResult(success=False, guid=part.guid, message=str(e)))
+                continue
             if done:
+                succeeded += 1
+                moved_ids.add(part.id)
+                results.append(PlacementResult(success=True, guid=part.guid))
+            else:
+                logger.warning("Tekla refused to %s %s", op, part.guid)
+                results.append(PlacementResult(success=False, guid=part.guid, message=f"Tekla refused to {op} the object"))
+
+        # A child went along only if its carrier part was actually moved or copied
+        for child in children:
+            if _carrier_ids(child) & moved_ids:
                 carried += 1
             else:
-                results.append(PlacementResult(success=False, guid=guid, message=f"Bolt group joining moved parts was not moved: {error}"))
+                results.append(PlacementResult(success=False, guid=child.guid, message=f"Not {action.lower()}, as the part that carries it failed to {op}"))
+
+        if not copy:
+            for bolt in _joint_bolts(objects, moved_ids, handled_ids):
+                guid = bolt.Identifier.GUID.ToString()
+                try:
+                    done = bool(Operation.MoveObject(bolt, move_vec))
+                    error = "" if done else "Tekla refused to move it"
+                except Exception as e:
+                    logger.exception("Failed to move bolt group %s joining moved parts: %s", guid, str(e))
+                    done, error = False, str(e)
+                if done:
+                    carried += 1
+                else:
+                    results.append(PlacementResult(success=False, guid=guid, message=f"Bolt group joining moved parts was not moved: {error}"))
 
     total = len(results)
     commit_success = model.commit_changes()
@@ -609,7 +644,7 @@ def _move_or_copy_elements(dx: float, dy: float, dz: float, copy: bool) -> ToolR
             succeeded=succeeded,
             failed=total - succeeded,
             results=results,
-            message=f"{action} {succeeded} of {total} elements{carried_note}{_commit_failure_note(commit_success, f'{verb} {succeeded} elements')}",
+            message=f"{action} {succeeded} of {total} elements{carried_note}{_commit_failure_note(commit_success, f'{verb} {succeeded} elements')}{plane_scope.failure_note}",
         ).model_dump(mode="json", exclude_none=True)
     )
 
@@ -620,6 +655,7 @@ def move_elements(
     dx: Annotated[float, Field(allow_inf_nan=False, description="Displacement in X direction (mm)")] = 0.0,
     dy: Annotated[float, Field(allow_inf_nan=False, description="Displacement in Y direction (mm)")] = 0.0,
     dz: Annotated[float, Field(allow_inf_nan=False, description="Displacement in Z direction (mm)")] = 0.0,
+    work_plane: WorkPlane = "global",
 ) -> ToolResult:
     """
     Moves all selected elements by a displacement offset relative to their current positions.
@@ -630,13 +666,14 @@ def move_elements(
 
     ## COORDINATE SYSTEM
     X, Y = horizontal plane, Z = vertical (height, mm). Z+ is up.
+    Coordinates are in the global plane unless `work_plane` is 'current'.
     dx, dy, dz are relative offsets - not absolute coordinates.
 
     ## EXAMPLES
     # Move selected elements 1000 mm in X
     move_elements(dx=1000)
     """
-    return _move_or_copy_elements(dx, dy, dz, copy=False)
+    return _move_or_copy_elements(dx, dy, dz, copy=False, work_plane=work_plane)
 
 
 @modeling_provider.tool(tags={"modeling"}, annotations={"readOnlyHint": False, "destructiveHint": False})
@@ -645,6 +682,7 @@ def copy_elements(
     dx: Annotated[float, Field(allow_inf_nan=False, description="Displacement in X direction (mm)")] = 0.0,
     dy: Annotated[float, Field(allow_inf_nan=False, description="Displacement in Y direction (mm)")] = 0.0,
     dz: Annotated[float, Field(allow_inf_nan=False, description="Displacement in Z direction (mm)")] = 0.0,
+    work_plane: WorkPlane = "global",
 ) -> ToolResult:
     """
     Copies all selected elements by a displacement offset relative to their current positions.
@@ -654,13 +692,14 @@ def copy_elements(
 
     ## COORDINATE SYSTEM
     X, Y = horizontal plane, Z = vertical (height, mm). Z+ is up.
+    Coordinates are in the global plane unless `work_plane` is 'current'.
     dx, dy, dz are relative offsets - not absolute coordinates.
 
     ## EXAMPLES
     # Copy selected elements 500 mm diagonally
     copy_elements(dx=500, dy=500)
     """
-    return _move_or_copy_elements(dx, dy, dz, copy=True)
+    return _move_or_copy_elements(dx, dy, dz, copy=True, work_plane=work_plane)
 
 
 def _check_grid_axis(axis: str, coordinates: list[float], labels: list[str]) -> None:

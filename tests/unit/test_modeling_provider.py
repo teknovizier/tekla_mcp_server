@@ -18,6 +18,7 @@ if os.getenv("CI") == "true":
 
 # `providers/__init__` exports the provider object under the module's name, so load the module itself
 mp = importlib.import_module("tekla_mcp_server.providers.modeling_provider")
+tu = importlib.import_module("tekla_mcp_server.tekla.utils")
 
 
 def _part(part_id: int) -> MagicMock:
@@ -351,3 +352,76 @@ class TestDeleteFailures:
     def test_exception_on_an_object_already_gone_counts_as_deleted(self):
         result, _ = self._delete([self._object(1, RuntimeError("father deleted"))], present=set())
         assert (result["status"], result["total_deleted"]) == ("success", 1)
+
+
+class TestWorkPlaneScope:
+    """`_WorkPlaneScope` switches to the global plane and puts the previous plane back."""
+
+    @pytest.fixture
+    def handler(self) -> Iterator[MagicMock]:
+        """Return the mocked work plane handler of a mocked model, with `TransformationPlane` patched."""
+        model = MagicMock()
+        with patch.object(tu, "TransformationPlane") as plane_class:
+            handler = model.model.GetWorkPlaneHandler.return_value
+            handler.GetCurrentTransformationPlane.return_value = "saved plane"
+            handler.global_plane = plane_class.return_value
+            handler.owner = model
+            yield handler
+
+    def test_global_sets_the_global_plane_and_restores_the_saved_one(self, handler):
+        with tu.WorkPlaneScope(handler.owner, "global"):
+            assert handler.SetCurrentTransformationPlane.call_args_list[-1].args == (handler.global_plane,)
+        assert handler.SetCurrentTransformationPlane.call_args_list[-1].args == ("saved plane",)
+
+    def test_enter_returns_the_work_plane_handler(self, handler):
+        with tu.WorkPlaneScope(handler.owner) as entered:
+            assert entered is handler
+
+    def test_global_restores_when_the_block_raises(self, handler):
+        with pytest.raises(RuntimeError):
+            with tu.WorkPlaneScope(handler.owner, "global"):
+                raise RuntimeError("boom")
+        assert handler.SetCurrentTransformationPlane.call_args_list[-1].args == ("saved plane",)
+
+    def test_current_leaves_the_plane_alone(self, handler):
+        with tu.WorkPlaneScope(handler.owner, "current"):
+            pass
+        handler.GetCurrentTransformationPlane.assert_not_called()
+        handler.SetCurrentTransformationPlane.assert_not_called()
+
+    @pytest.mark.parametrize("work_plane", ["local", "Global", "", None])
+    def test_unknown_work_plane_is_rejected(self, handler, work_plane):
+        with pytest.raises(ValueError, match="work_plane"):
+            tu.WorkPlaneScope(handler.owner, work_plane)
+        handler.SetCurrentTransformationPlane.assert_not_called()
+
+    def test_failed_restore_is_flagged_and_does_not_raise(self, handler):
+        handler.SetCurrentTransformationPlane.side_effect = [None, RuntimeError("restore failed")]
+        scope = tu.WorkPlaneScope(handler.owner, "global")
+        with scope:
+            pass
+        assert scope.restore_failed is True
+        assert "could not be restored" in scope.failure_note
+
+    def test_failed_restore_keeps_the_exception_of_the_block(self, handler):
+        handler.SetCurrentTransformationPlane.side_effect = [None, RuntimeError("restore failed")]
+        with pytest.raises(ValueError, match="from the block"):
+            with tu.WorkPlaneScope(handler.owner, "global"):
+                raise ValueError("from the block")
+
+    def test_note_is_empty_after_a_clean_restore(self, handler):
+        scope = tu.WorkPlaneScope(handler.owner, "global")
+        with scope:
+            pass
+        assert scope.failure_note == ""
+
+
+def test_failed_plane_restore_is_reported_in_the_move_result(operation):
+    """The move result still lists what moved and says the work plane could not be restored."""
+    part = _part(1)
+    handler = mp.TeklaModel.return_value.model.GetWorkPlaneHandler.return_value
+    handler.SetCurrentTransformationPlane.side_effect = [None, RuntimeError("restore failed")]
+    with patch.object(tu, "TransformationPlane"):
+        result = _run(False, [[part]])
+    assert (result["total"], result["succeeded"]) == (1, 1)
+    assert "could not be restored" in result["message"]

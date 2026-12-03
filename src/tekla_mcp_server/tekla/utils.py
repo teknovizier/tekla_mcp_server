@@ -8,11 +8,10 @@ import filecmp
 import re
 import shutil
 import time
-from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import wraps, lru_cache
 from typing import Any, Literal
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from pathlib import Path
 
 
@@ -561,24 +560,52 @@ def get_parts_in_extent(min_point: FloatArray, max_point: FloatArray, max_object
     return parts
 
 
-@contextmanager
-def global_work_plane(model: TeklaModel) -> Iterator[Any]:
+class WorkPlaneScope:
     """
-    Run a block in the global work plane and restore the previous plane afterwards.
+    Run a block in the requested work plane and restore the previous plane afterwards.
+
+    A failed restore is logged and flagged, not raised. The block has already changed the model by
+    then, and an exception would hide which elements succeeded and invite a duplicating retry.
+    Report it through `failure_note`.
 
     Args:
         model: Tekla model wrapper
+        work_plane: 'global' to switch to the global plane for the block, 'current' to keep the plane set in Tekla
 
-    Yields:
-        The work plane handler, for temporary switches inside the block
+    Raises:
+        ValueError: If `work_plane` is neither 'global' nor 'current'
     """
-    handler = model.model.GetWorkPlaneHandler()
-    saved_plane = handler.GetCurrentTransformationPlane()
-    try:
-        handler.SetCurrentTransformationPlane(TransformationPlane())
-        yield handler
-    finally:
-        handler.SetCurrentTransformationPlane(saved_plane)
+
+    def __init__(self, model: TeklaModel, work_plane: str = "global") -> None:
+        if work_plane not in ("global", "current"):
+            raise ValueError(f"work_plane must be 'global' or 'current', got {work_plane!r}")
+        self._handler = model.model.GetWorkPlaneHandler()
+        self._global = work_plane == "global"
+        self._saved: Any = None
+        self.restore_failed = False
+
+    def __enter__(self) -> Any:
+        """Switch the plane when needed and return the work plane handler, for temporary switches inside the block."""
+        if self._global:
+            self._saved = self._handler.GetCurrentTransformationPlane()
+            self._handler.SetCurrentTransformationPlane(TransformationPlane())
+        return self._handler
+
+    def __exit__(self, *exc_info: object) -> None:
+        if not self._global:
+            return
+        try:
+            self._handler.SetCurrentTransformationPlane(self._saved)
+        except Exception:
+            logger.exception("Restoring the work plane failed")
+            self.restore_failed = True
+
+    @property
+    def failure_note(self) -> str:
+        """Text to append to the result message, empty when the plane was restored."""
+        if self.restore_failed:
+            return ". The work plane could not be restored, so check the work plane set in Tekla"
+        return ""
 
 
 def get_oriented_box(part: TeklaPart, work_plane_handler: Any) -> OrientedBox | None:
@@ -589,12 +616,12 @@ def get_oriented_box(part: TeklaPart, work_plane_handler: Any) -> OrientedBox | 
     angle, but a bent PolyBeam's coordinate system follows only its first segment, so
     its own-axis box can be metres too large. The global box is then the tighter one.
 
-    Must run in the global work plane (`global_work_plane`). The part's plane is set
+    Must run in the global work plane (`WorkPlaneScope`). The part's plane is set
     only to read the solid and the global plane is set again before returning.
 
     Args:
         part: Part to measure
-        work_plane_handler: Handler from `global_work_plane`
+        work_plane_handler: Handler from `WorkPlaneScope`
 
     Returns:
         The box in global coordinates, or None when the part has no solid

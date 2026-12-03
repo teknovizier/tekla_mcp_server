@@ -258,7 +258,7 @@ class TestOrphanRebarGeometryUnreadable:
         with (
             patch.object(operations_module, "TeklaModel"),
             patch.object(operations_module, "wrap_model_objects", return_value=[assembly]),
-            patch.object(operations_module, "global_work_plane"),
+            patch.object(operations_module, "WorkPlaneScope"),
             patch.object(operations_module, "_get_reinforcement_ids", return_value=set()),
             patch.object(operations_module, "_check_element_bounding_box_rebars", return_value=(found, {1, 2})),
         ):
