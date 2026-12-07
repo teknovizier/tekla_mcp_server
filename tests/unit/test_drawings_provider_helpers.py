@@ -20,6 +20,7 @@ from tekla_mcp_server.providers.drawings_provider import (
     _dimension_lost_all_anchors,
     _run_export_macro,
     _run_print_macro,
+    _target_value_matches,
     _wait_for_new_files,
 )
 from tekla_mcp_server.tekla.loader import BoltArray, BoltXYList
@@ -284,3 +285,23 @@ def test_classify_unmarked_category_covers_all_bolt_groups():
     # BoltXYList is a BoltGroup but not a BoltArray - the old BoltArray-only check missed it.
     assert _classify_unmarked_category(BoltXYList()) == "bolts"
     assert _classify_unmarked_category(BoltArray()) == "bolts"
+
+
+class TestTargetValueMatches:
+    def test_in_matches_case_insensitive(self):
+        assert _target_value_matches("concrete", ["CONCRETE"], "in") is True
+
+    def test_in_rejects_other_value(self):
+        assert _target_value_matches("STEEL", ["CONCRETE"], "in") is False
+
+    def test_not_in_selects_other_values(self):
+        assert _target_value_matches("CONCRETE", ["STEEL"], "not_in") is True
+        assert _target_value_matches("STEEL", ["steel"], "not_in") is False
+
+    def test_unreadable_value_never_matches(self):
+        # Section/detail/weld marks resolve to no target - never delete them by target filter
+        assert _target_value_matches(None, ["STEEL"], "not_in") is False
+        assert _target_value_matches(None, ["STEEL"], "in") is False
+
+    def test_whitespace_is_ignored(self):
+        assert _target_value_matches(" STEEL ", ["steel"], "in") is True

@@ -58,6 +58,7 @@ from tekla_mcp_server.tekla.drawing_utils import (
     compute_section_alignment,
     categorize_drawing_object,
     extract_annotation_content,
+    resolve_mark_target_object,
     CATEGORY_TYPES,
     DEFAULT_ANNOTATION_CATEGORIES,
 )
@@ -1826,6 +1827,238 @@ def delete_clouds(
             "total_deleted": total_deleted,
             "total_failed": total_failed,
             "views": view_results,
+        }
+    )
+
+
+def _read_target_property(model_obj: Any, property_name: str) -> str | None:
+    """
+    Read a string report property of a mark's target model object.
+
+    Args:
+        model_obj: The model object a mark points at.
+        property_name: Report property name (e.g. 'MATERIAL_TYPE', 'NAME', 'PHASE.NAME').
+
+    Returns:
+        The property value, or None if it cannot be read as a string.
+    """
+    try:
+        is_ok, value = model_obj.GetReportProperty(property_name, str())
+    except Exception as e:
+        logger.debug("GetReportProperty(%s) raised: %s", property_name, e)
+        return None
+    return str(value) if is_ok else None
+
+
+def _target_value_matches(value: str | None, target_values: list[str], target_match: str) -> bool:
+    """
+    Decide whether a mark target's property value selects the mark.
+
+    An unreadable value (None) never matches, so marks whose target cannot be
+    resolved (section/detail/weld marks, or a missing property) are never picked.
+
+    Args:
+        value: The target's property value, or None if unreadable.
+        target_values: Values to compare against, case-insensitive.
+        target_match: "in" selects when value is one of target_values, "not_in" when it is not.
+
+    Returns:
+        True if the mark should be selected.
+    """
+    if value is None:
+        return False
+    wanted = {v.strip().upper() for v in target_values}
+    is_in = value.strip().upper() in wanted
+    return is_in if target_match == "in" else not is_in
+
+
+@drawings_provider.tool(tags={"drawings"}, annotations={"readOnlyHint": False, "destructiveHint": True})
+@mcp_handler(scope="tool")
+def delete_annotations(
+    category: Annotated[Literal["marks", "text", "dimensions", "graphics"], Field(description="Annotation category to delete from")],
+    view_keys: Annotated[list[str], Field(description="View keys to process (from `get_drawing_views`). Processes all views, including the sheet, when empty")] = [],
+    content_filter: Annotated[
+        dict[str, Any] | StringFilterOption | None,
+        Field(description="Filter on the annotation's text (marks and text only), same shape as `get_drawings` filters"),
+    ] = None,
+    target_property: Annotated[
+        str | None,
+        Field(description="Marks only: string report property of the part the mark points at (e.g. 'MATERIAL_TYPE', 'NAME')"),
+    ] = None,
+    target_values: Annotated[list[str], Field(description="Marks only: values of `target_property` to compare against, case-insensitive")] = [],
+    target_match: Annotated[
+        Literal["in", "not_in"],
+        Field(description="Marks only: delete marks whose target value is `in` target_values, or `not_in` them"),
+    ] = "in",
+    dry_run: Annotated[bool, Field(description="Only list what would be deleted, change nothing")] = False,
+    limit: Annotated[int, Field(description="Max matched annotations in the list", ge=1)] = 200,
+) -> ToolResult:
+    """
+    Delete annotations (marks, text, dimensions, graphics) from the active drawing by content or by mark target.
+
+    At least one of `content_filter` or `target_property` is required, so a call never wipes a whole category.
+    Marks whose target cannot be resolved (section, detail, weld marks) are never matched by a target filter.
+    Run with `dry_run: true` first to review the matches.
+
+    ## EXAMPLES
+    # Delete a note on the sheet
+    {"category": "text", "content_filter": {"conditions": {"match_type": "Contains", "value": "REVIEW ONLY"}}}
+
+    # Delete every mark that points at a concrete part in one view
+    {"category": "marks", "view_keys": ["ModelView_11236"], "target_property": "MATERIAL_TYPE", "target_values": ["CONCRETE"]}
+
+    # Keep only marks on steel parts
+    {"category": "marks", "target_property": "MATERIAL_TYPE", "target_values": ["STEEL"], "target_match": "not_in", "dry_run": true}
+    """
+    if content_filter is None and not target_property:
+        raise ValueError("Provide `content_filter` or `target_property` - deleting a whole category is not allowed.")
+    if content_filter is not None and category not in ("marks", "text"):
+        raise ValueError("`content_filter` applies to marks and text only.")
+    if target_property and category != "marks":
+        raise ValueError("`target_property` applies to marks only.")
+    if target_property and not target_values:
+        raise ValueError("`target_values` is required with `target_property`.")
+
+    filter_option = to_filter_option(content_filter, StringFilterOption) if content_filter is not None else None
+
+    handler = TeklaDrawingHandler()
+    drawing = handler.require_active_drawing()
+
+    if view_keys:
+        index = handler.index_views_by_key()
+        missing = [k for k in view_keys if k not in index]
+        if missing:
+            raise ValueError(f"View(s) not found: {missing}. Use `get_drawing_views` to list valid keys.")
+        views = [index[k] for k in view_keys]
+    else:
+        views = handler.get_drawing_views()
+
+    model: TeklaModel | None = TeklaModel() if category == "marks" else None
+    type_filter = list(CATEGORY_TYPES[category])
+
+    matched: list[dict[str, Any]] = []
+    total_matched = 0
+    total_deleted = 0
+    total_failed = 0
+
+    for tekla_view in views:
+        # Sheet view aggregates marks/dimensions from all child views - only its
+        # own text/graphics belong to it (same rule as get_view_annotations)
+        if tekla_view.is_sheet and category not in ("text", "graphics"):
+            continue
+        objects = tekla_view.get_all_objects(type_filter)
+        if objects is None:
+            logger.warning("delete_annotations: failed to enumerate view '%s'", tekla_view.view_key)
+            continue
+
+        for obj in objects:
+            info = extract_annotation_content(obj, category, None)
+            if filter_option is not None and not matches_string_filter(info.get("content") or "", filter_option):
+                continue
+
+            target_value: str | None = None
+            if target_property and model is not None:
+                target_obj = resolve_mark_target_object(obj, model)
+                target_value = _read_target_property(target_obj, target_property) if target_obj is not None else None
+                if not _target_value_matches(target_value, target_values, target_match):
+                    continue
+                info["target_guid"] = target_obj.Identifier.GUID.ToString() if target_obj is not None else None
+                info["target_value"] = target_value
+
+            total_matched += 1
+            info["view_key"] = tekla_view.view_key
+            if not dry_run:
+                try:
+                    if obj.Delete():
+                        total_deleted += 1
+                        info["deleted"] = True
+                    else:
+                        total_failed += 1
+                        info["deleted"] = False
+                except Exception as e:
+                    logger.warning("Delete() raised for %s in view '%s': %s", info["type"], tekla_view.view_key, e)
+                    total_failed += 1
+                    info["deleted"] = False
+            if len(matched) < limit:
+                matched.append(info)
+
+    if total_deleted > 0 and not drawing.commit_changes():
+        raise RuntimeError(f"CommitChanges() failed after deleting {total_deleted} annotation(s). The drawing editor may not reflect the changes.")
+
+    if dry_run or total_failed == 0:
+        status = "success"
+    else:
+        status = "partial" if total_deleted else "error"
+    logger.info("delete_annotations: category=%s matched=%d deleted=%d failed=%d dry_run=%s", category, total_matched, total_deleted, total_failed, dry_run)
+    return ToolResult(
+        structured_content={
+            "status": status,
+            "dry_run": dry_run,
+            "category": category,
+            "total_matched": total_matched,
+            "total_deleted": total_deleted,
+            "total_failed": total_failed,
+            "matched": matched,
+            "limit": limit,
+            "has_more": total_matched > len(matched),
+        }
+    )
+
+
+@drawings_provider.tool(tags={"drawings"}, annotations={"readOnlyHint": False, "destructiveHint": True})
+@mcp_handler(scope="tool")
+def load_view_attributes(
+    view_keys: Annotated[list[str], Field(description="View keys to update (from `get_drawing_views`)", min_length=1)],
+    attributes_file: Annotated[str, Field(description="Name of a view properties file saved from the View properties dialog, without extension")],
+) -> ToolResult:
+    """
+    Apply a saved view properties file to one or more drawing views.
+
+    Use it for settings the API cannot set field by field, most usefully a view filter:
+    save the view properties once in Tekla (e.g. as 'steel_only' with a MATERIAL_TYPE = STEEL filter),
+    then load that file into any view. Everything the file holds is applied, not only the filter.
+    """
+    handler = TeklaDrawingHandler()
+    drawing = handler.require_active_drawing()
+    index = handler.index_views_by_key()
+
+    results: list[dict[str, Any]] = []
+    succeeded = 0
+
+    for key in view_keys:
+        tekla_view = index.get(key)
+        if tekla_view is None:
+            results.append({"view_key": key, "status": "failed", "message": "View not found"})
+            continue
+        if tekla_view.is_sheet:
+            results.append({"view_key": key, "status": "failed", "message": "Cannot load view attributes into the sheet view"})
+            continue
+        try:
+            if tekla_view.load_attributes(attributes_file):
+                succeeded += 1
+                results.append({"view_key": key, "status": "success"})
+            else:
+                results.append(
+                    {"view_key": key, "status": "failed", "message": f"Could not load '{attributes_file}' or Modify() failed - check the file name and that it was saved for this view type"}
+                )
+        except Exception as e:
+            logger.error("Failed to load attributes '%s' into view %s: %s", attributes_file, key, e)
+            results.append({"view_key": key, "status": "error", "message": str(e)})
+
+    if succeeded > 0 and not drawing.commit_changes():
+        raise RuntimeError("CommitChanges() failed after loading view attributes.")
+
+    total = len(view_keys)
+    status = "success" if succeeded == total else "partial" if succeeded else "error"
+    logger.info("load_view_attributes: '%s' applied to %d/%d view(s)", attributes_file, succeeded, total)
+    return ToolResult(
+        structured_content={
+            "status": status,
+            "attributes_file": attributes_file,
+            "total": total,
+            "succeeded": succeeded,
+            "failed": total - succeeded,
+            "results": results,
         }
     )
 

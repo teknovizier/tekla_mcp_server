@@ -371,9 +371,9 @@ def render_content_elements(content: Any) -> str:
     return "".join(parts)
 
 
-def _extract_mark_target(mark: Any, model: "TeklaModel") -> str | None:
+def resolve_mark_target_object(mark: Any, model: "TeklaModel") -> Any | None:
     """
-    GUID of the model object a mark points at.
+    Model object a mark points at.
 
     A drawing mark associates to its model object via `GetRelatedObjects()`,
     which yields drawing-side objects: the mark's own LeaderLine (no model
@@ -381,15 +381,14 @@ def _extract_mark_target(mark: Any, model: "TeklaModel") -> str | None:
 
     The drawing-side GUID is always zero, so the integer
     ModelIdentifier.ID is resolved to a model object via
-    TeklaModel.get_object_by_id() (which can take an integer), and that
-    object's own (non-zero) GUID is returned.
+    TeklaModel.get_object_by_id() (which can take an integer).
 
     Args:
         mark: A Tekla.Structures.Drawing mark object.
-        model: Model used to resolve the integer ID to a GUID.
+        model: Model used to resolve the integer ID to a model object.
 
     Returns:
-        The target object's GUID string, or None when the mark points at no
+        The target ModelObject, or None when the mark points at no
         resolvable model object (e.g. WeldMark) or the call fails.
     """
     try:
@@ -415,10 +414,35 @@ def _extract_mark_target(mark: Any, model: "TeklaModel") -> str | None:
             model_obj = model.get_object_by_id(obj_id)
             if model_obj is None:
                 continue
-            return model_obj.Identifier.GUID.ToString()
+            return model_obj
     except Exception as e:
         logger.debug("Failed to resolve mark target for %s: %s", type(mark).__name__, e)
     return None
+
+
+def _extract_mark_target(mark: Any, model: "TeklaModel") -> str | None:
+    """
+    GUID of the model object a mark points at.
+
+    Resolves the target via `resolve_mark_target_object` and returns that
+    object's own (non-zero) GUID.
+
+    Args:
+        mark: A Tekla.Structures.Drawing mark object.
+        model: Model used to resolve the integer ID to a GUID.
+
+    Returns:
+        The target object's GUID string, or None when the mark points at no
+        resolvable model object (e.g. WeldMark) or the call fails.
+    """
+    model_obj = resolve_mark_target_object(mark, model)
+    if model_obj is None:
+        return None
+    try:
+        return model_obj.Identifier.GUID.ToString()
+    except Exception as e:
+        logger.debug("Failed to read GUID of mark target for %s: %s", type(mark).__name__, e)
+        return None
 
 
 def matches_string_filter(value: str, filter_option: StringFilterOption | None) -> bool:

@@ -234,6 +234,25 @@ class TeklaDrawingView:
         self._view.Attributes = attrs
         return self._view.Modify()
 
+    def load_attributes(self, attributes_file: str) -> bool:
+        """
+        Loads a saved view properties file into this view and commits via Modify().
+
+        The file is the one saved from the View properties dialog, so it carries
+        everything the dialog holds (filter, part/mark settings, label, ...).
+
+        Args:
+            attributes_file: Name of the saved view properties file, without extension.
+
+        Returns:
+            True if the file was found and Modify() succeeded.
+        """
+        attrs = self._view.Attributes
+        if not attrs.LoadAttributes(attributes_file):
+            return False
+        self._view.Attributes = attrs
+        return self._view.Modify()
+
     @overload
     def get_all_objects(self) -> list[DrawingObject] | None: ...
 

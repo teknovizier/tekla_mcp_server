@@ -140,6 +140,25 @@ class TestSetAttributes:
         assert mock_view.Attributes.ReflectedView == "untouched"
 
 
+class TestLoadAttributes:
+    def test_loads_file_and_modifies(self, wrapper: TeklaDrawingView, mock_view: MagicMock):
+        mock_view.Attributes.LoadAttributes.return_value = True
+        mock_view.Modify.return_value = True
+        assert wrapper.load_attributes("steel_only") is True
+        mock_view.Attributes.LoadAttributes.assert_called_once_with("steel_only")
+        mock_view.Modify.assert_called_once_with()
+
+    def test_missing_file_skips_modify(self, wrapper: TeklaDrawingView, mock_view: MagicMock):
+        mock_view.Attributes.LoadAttributes.return_value = False
+        assert wrapper.load_attributes("nope") is False
+        mock_view.Modify.assert_not_called()
+
+    def test_returns_false_when_modify_fails(self, wrapper: TeklaDrawingView, mock_view: MagicMock):
+        mock_view.Attributes.LoadAttributes.return_value = True
+        mock_view.Modify.return_value = False
+        assert wrapper.load_attributes("steel_only") is False
+
+
 class TestViewKeyFallback:
     def test_fallback_to_origin_on_reflection_failure(self, wrapper: TeklaDrawingView, mock_view: MagicMock):
         with patch.object(mock_view.GetType(), "GetProperty", return_value=None):

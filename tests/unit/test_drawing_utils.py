@@ -20,6 +20,7 @@ from tekla_mcp_server.tekla.drawing_utils import (
     _extract_mark_target,
     _radius_dimension_value,
     _straight_dimension_length,
+    resolve_mark_target_object,
     assign_sheet_number,
     color_for_issue_types,
     compute_section_alignment,
@@ -97,6 +98,23 @@ class TestExtractMarkTarget:
 
     def test_none_enumerator_returns_none(self):
         assert _extract_mark_target(SimpleNamespace(GetRelatedObjects=lambda: None), StubModel()) is None
+
+
+class TestResolveMarkTargetObject:
+    def test_returns_model_object_not_guid(self):
+        mark = StubRelatedMark([_related(None), _related(42)])
+        target = resolve_mark_target_object(mark, StubModel())
+        assert target is not None
+        assert target.Identifier.GUID.ToString() == "guid-42"
+
+    def test_only_leaderline_returns_none(self):
+        assert resolve_mark_target_object(StubRelatedMark([_related(None)]), StubModel()) is None
+
+    def test_get_related_objects_raising_returns_none(self):
+        def boom():
+            raise RuntimeError("boom")
+
+        assert resolve_mark_target_object(SimpleNamespace(GetRelatedObjects=boom), StubModel()) is None
 
     def test_call_failure_returns_none(self):
         def boom():
