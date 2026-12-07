@@ -32,6 +32,10 @@ from tekla_mcp_server.providers import (
     components_provider,
     drawings_provider,
     modeling_provider,
+    drawing_objects_provider,
+    annotations_provider,
+    drawing_authoring_provider,
+    drawing_api_provider,
 )
 
 
@@ -85,6 +89,10 @@ mcp.add_provider(operations_provider)
 mcp.add_provider(components_provider)
 mcp.add_provider(drawings_provider)
 mcp.add_provider(modeling_provider)
+mcp.add_provider(drawing_objects_provider)
+mcp.add_provider(annotations_provider)
+mcp.add_provider(drawing_authoring_provider)
+mcp.add_provider(drawing_api_provider)
 
 
 # Run the MCP server locally
@@ -114,7 +122,10 @@ if __name__ == "__main__":
         mcp.add_transform(ReadOnlyToolFilter())
         logger.info("Read-only mode: only read-only tools shown")
 
-    disabled = get_config().excluded_tags
+    disabled = set(get_config().excluded_tags)
+    if not get_config().drawing_api_enabled:
+        # invoke_drawing_api / run_drawing_script stay off unless settings.json turns them on
+        disabled.add("drawing_api_unsafe")
     if disabled:
         mcp.disable(tags=disabled)
         logger.info("Disabled tools with tags: %s", disabled)

@@ -12,6 +12,10 @@ from tekla_mcp_server.providers.operations_provider import operations_provider
 from tekla_mcp_server.providers.components_provider import components_provider
 from tekla_mcp_server.providers.drawings_provider import drawings_provider
 from tekla_mcp_server.providers.modeling_provider import modeling_provider
+from tekla_mcp_server.providers.drawing_objects_provider import drawing_objects_provider
+from tekla_mcp_server.providers.annotations_provider import annotations_provider
+from tekla_mcp_server.providers.drawing_authoring_provider import drawing_authoring_provider
+from tekla_mcp_server.providers.drawing_api_provider import drawing_api_provider
 
 __all__ = [
     "resources_provider",
@@ -22,4 +26,8 @@ __all__ = [
     "components_provider",
     "drawings_provider",
     "modeling_provider",
+    "drawing_objects_provider",
+    "annotations_provider",
+    "drawing_authoring_provider",
+    "drawing_api_provider",
 ]

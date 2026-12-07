@@ -45,6 +45,7 @@ from tekla_mcp_server.drawing_export import (
     pdf_print_options_outputs_single_file,
 )
 from tekla_mcp_server.tekla.filter_builder import to_filter_option
+from tekla_mcp_server.tekla.drawing_api import object_geometry, object_handle
 from tekla_mcp_server.tekla.utils import ensure_macro_installed, ensure_export_settings_installed, get_available_attribute_files, wait_for_macro
 from tekla_mcp_server.providers.operations_provider import run_macro
 from tekla_mcp_server.tekla.drawing_utils import (
@@ -1300,11 +1301,15 @@ def get_view_annotations(
         Field(description="Restrict to one annotation category. Counts then cover only that category instead of every annotation."),
     ] = "all",
     limit: Annotated[int, Field(description="Max annotations in the list", ge=1)] = 200,
+    include_geometry: Annotated[bool, Field(description="Add each annotation's insertion point and bounding box (view coordinates)")] = False,
 ) -> ToolResult:
     """
     Read the annotations (marks, dimensions, text) shown in a drawing view.
 
-    Each annotation reports its content but no geometry/coordinates.
+    Each annotation carries a `handle` for the drawing object tools (`set_drawing_object_attributes`,
+    `move_annotations`, `delete_drawing_objects`, ...).
+
+    Each annotation reports its content; coordinates only with `include_geometry`.
     """
     handler = TeklaDrawingHandler()
     handler.require_active_drawing()
@@ -1336,6 +1341,10 @@ def get_view_annotations(
         if category == "marks" and collecting and model is None:
             model = TeklaModel()
         annotation = extract_annotation_content(obj, category, model if collecting else None)
+        if collecting:
+            annotation["handle"] = object_handle(obj)
+            if include_geometry:
+                annotation.update(object_geometry(obj))
         # Marks with no readable content (e.g. empty Mark.Content) are
         # excluded from the count - they carry no useful information
         if category == "marks" and annotation.get("content") is None:
