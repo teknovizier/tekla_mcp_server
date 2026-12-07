@@ -26,6 +26,7 @@ Failures CI cannot catch (silent, delayed or Tekla-behavioral):
 - **Work plane**: to work in an object's local coordinates, save the current plane, set the local one, then restore it in a `finally` (`GetWorkPlaneHandler().GetCurrentTransformationPlane()` / `SetCurrentTransformationPlane(...)`). Leaving it changed corrupts later geometry.
 - **CI-enforced invariants** (pure-AST unit tests that fail the PR): `test_tool_annotations.py` requires every `@<provider>.tool` to pass `annotations` with a boolean `readOnlyHint` (and a boolean `destructiveHint` when not read-only), `test_docs_reference_parity.py` requires `docs/reference.md` to list exactly the tools and resources in code. Both scan only `providers/*_provider.py` (resources: only `resources_provider.py`), so a tool or resource defined elsewhere evades both checks.
 - **`readOnlyHint` is security-critical**: read-only mode (`ReadOnlyToolFilter`) only filters tool visibility - there is no runtime write-block, and CI checks the hint is present, not correct. A mutating tool mislabeled `readOnlyHint: True` will run in read-only mode. Only human review catches a wrong hint.
+- **`SetUserProperty` returns `True` when Tekla stored something else**: it cuts UDA names at 19 characters (longer names with the same start merge into one UDA), text values at 255 characters (measured on Tekla 2026) and converts text to the Windows code page of the machine, replacing characters outside it with a look-alike or `?` (measured on a cp1251 machine: `ÅÄÖ` was stored as `AAO`, and two names that differed only in such characters became one UDA). An option list UDA stores the 0-based index of its entry, so its label as text shows blank and this is not detected. Never call `SetUserProperty` directly, use `set_user_property` of the wrappers (the `Uda` class in `uda.py`), which checks the name and text, reads the value back and restores the previous value on a mismatch.
 - **Logging uses lazy `%`-args**: in `logger.*` calls use `logger.info("x=%s", x)`, never f-strings (defers formatting, this is the one place f-strings are not used).
 
 ---
@@ -94,6 +95,7 @@ tekla_mcp_server/
 ├── src/tekla_mcp_server/
 │   ├── config.py                        # Configuration management
 │   ├── drawing_export.py                # Export and print settings XML patching
+│   ├── drawing_layout.py                # Pure helpers for drawing object tools: handles, points, mark overlap solver, script checks
 │   ├── dxf_operations.py                # DXF entity resolution and drawing collision checks
 │   ├── embeddings.py                    # Semantic attribute resolution
 │   ├── filter_fields.py                 # Filter tree field catalog
@@ -101,10 +103,15 @@ tekla_mcp_server/
 │   ├── init.py                          # Logger and DLL loading
 │   ├── mcp_server.py                    # Main server entrypoint
 │   ├── models.py                        # Data models and enums
+│   ├── uda.py                           # `Uda` class: checked UDA writes (no Tekla import)
 │   ├── utils.py                         # Shared decorators and utilities
 │   ├── providers/
 │   │   ├── components_provider.py       # put/get/modify/remove_components
 │   │   ├── drawings_provider.py         # get_drawings, print_drawings, ...
+│   │   ├── drawing_objects_provider.py  # handles, selection, attributes by path, move/arrange, insert, describe_drawing_api
+│   │   ├── annotations_provider.py      # text, marks, dimensions, level marks, symbols, graphics, links, files
+│   │   ├── drawing_authoring_provider.py # section/detail/base views, extents, layout, status, AutoDrawing, plug-ins
+│   │   ├── drawing_api_provider.py      # invoke_drawing_api, run_drawing_script (tag drawing_api_unsafe, off by default)
 │   │   ├── modeling_provider.py         # place_beams/columns/panels/slabs, move, grid
 │   │   ├── operations_provider.py       # cut, orphans, clash_check, find_nearby_elements, macro, ...
 │   │   ├── properties_provider.py       # get/set_elements_properties, compare, copy_properties_from_ifc, ...
@@ -115,6 +122,8 @@ tekla_mcp_server/
 │       ├── loader.py                    # Single source for all Tekla.* DLL imports
 │       ├── clash_check.py               # Clash detection logic
 │       ├── component_handlers.py        # Component handler registry and implementations
+│       ├── drawing_api.py               # Reflection core: type lookup, handles, JSON <-> .NET, overload resolution, member paths
+│       ├── drawing_session.py           # Per-call context for drawing object tools (open drawing, handles, views)
 │       ├── drawing_utils.py             # Drawing helpers
 │       ├── filter_builder.py            # Filter expression builder helpers
 │       ├── interop.py                   # Python -> .NET conversions (imports only `loader`)
@@ -457,6 +466,8 @@ def _helper_function(param: str) -> dict[str, Any]:
 - Always call `drawing.commit_changes()` after any drawing mutation (analogous to `model.commit_changes()`)
 - Use `TeklaDrawingView` from `tekla/wrappers/view.py` for per-view operations (scale, origin, object enumeration)
 - `view.view_key` is **not stable across Tekla sessions** - IDs are reassigned on model reopen, do not persist them
+- Drawing object handles (`Text_48211`) follow the same rule: valid while the drawing is open. Resolve them with `DrawingSession().handles`
+- For a drawing API call whose 2025 signature is not certain, go through `tekla/drawing_api.py` (`construct`, `invoke_static`, `invoke_method`): the overload is picked at run time and a mismatch lists the real signatures
 
 ### Component Handler System
 The component handler system provides a plugin-like architecture for specialized Tekla components.

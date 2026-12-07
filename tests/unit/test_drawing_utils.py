@@ -15,7 +15,12 @@ if os.getenv("CI") == "true":
     pytest.skip("Skipping all tests (Tekla not available in CI)", allow_module_level=True)
 
 from tekla_mcp_server.tekla.drawing_utils import (
+    _curved_dimension_lengths,
+    _angle_dimension_value,
     _extract_mark_target,
+    _radius_dimension_value,
+    _straight_dimension_length,
+    resolve_mark_target_object,
     assign_sheet_number,
     color_for_issue_types,
     compute_section_alignment,
@@ -93,6 +98,23 @@ class TestExtractMarkTarget:
 
     def test_none_enumerator_returns_none(self):
         assert _extract_mark_target(SimpleNamespace(GetRelatedObjects=lambda: None), StubModel()) is None
+
+
+class TestResolveMarkTargetObject:
+    def test_returns_model_object_not_guid(self):
+        mark = StubRelatedMark([_related(None), _related(42)])
+        target = resolve_mark_target_object(mark, StubModel())
+        assert target is not None
+        assert target.Identifier.GUID.ToString() == "guid-42"
+
+    def test_only_leaderline_returns_none(self):
+        assert resolve_mark_target_object(StubRelatedMark([_related(None)]), StubModel()) is None
+
+    def test_get_related_objects_raising_returns_none(self):
+        def boom():
+            raise RuntimeError("boom")
+
+        assert resolve_mark_target_object(SimpleNamespace(GetRelatedObjects=boom), StubModel()) is None
 
     def test_call_failure_returns_none(self):
         def boom():
@@ -322,3 +344,64 @@ class TestColorForIssueTypes:
 
     def test_empty_types_falls_back_to_magenta(self):
         assert color_for_issue_types(set()) == DrawingColors.Magenta
+
+
+class TestStraightDimensionLength:
+    @staticmethod
+    def _pt(x: float, y: float = 0.0, z: float = 0.0) -> SimpleNamespace:
+        return SimpleNamespace(X=x, Y=y, Z=z)
+
+    def test_length_ignores_offset_distance(self):
+        dim = SimpleNamespace(StartPoint=self._pt(0), EndPoint=self._pt(1500), UpDirection=self._pt(0, 1), Distance=250.0)
+        assert _straight_dimension_length(dim) == 1500.0
+
+    def test_offset_component_between_points_is_removed(self):
+        dim = SimpleNamespace(StartPoint=self._pt(0, 0), EndPoint=self._pt(300, 40), UpDirection=self._pt(0, 1))
+        assert _straight_dimension_length(dim) == 300.0
+
+    def test_missing_points_returns_none(self):
+        dim = SimpleNamespace(StartPoint=None, EndPoint=self._pt(10), UpDirection=self._pt(0, 1))
+        assert _straight_dimension_length(dim) is None
+
+
+def _pt(x: float, y: float = 0.0, z: float = 0.0) -> SimpleNamespace:
+    return SimpleNamespace(X=x, Y=y, Z=z)
+
+
+class TestCurvedDimensionLengths:
+    @staticmethod
+    def _arc(a1: tuple, a2: tuple, a3: tuple) -> SimpleNamespace:
+        return SimpleNamespace(ArcPoint1=_pt(*a1), ArcPoint2=_pt(*a2), ArcPoint3=_pt(*a3))
+
+    def test_half_circle_ccw(self):
+        # Unit-radius-100 semicircle from (100, 0) over the top to (-100, 0)
+        dim = self._arc((100, 0), (0, 100), (-100, 0))
+        assert _curved_dimension_lengths(dim, [(100, 0), (-100, 0)]) == [314.2]
+
+    def test_large_arc_uses_side_through_second_point(self):
+        # Three quarters of a circle, not the short chord side
+        dim = self._arc((100, 0), (-100, 0), (0, 100))
+        assert _curved_dimension_lengths(dim, [(100, 0), (0, 100)]) == [471.2]
+
+    def test_clockwise_and_unordered_points(self):
+        dim = self._arc((-100, 0), (0, 100), (100, 0))
+        assert _curved_dimension_lengths(dim, [(100, 0), (0, 100), (-100, 0)]) == [157.1, 157.1]
+
+    def test_collinear_arc_points(self):
+        assert _curved_dimension_lengths(self._arc((0, 0), (1, 0), (2, 0)), [(0, 0), (2, 0)]) == []
+
+
+class TestRadiusAndAngleDimensions:
+    def test_radius_from_three_arc_points(self):
+        dim = SimpleNamespace(ArcPoint1=_pt(100, 0), ArcPoint2=_pt(0, 100), ArcPoint3=_pt(-100, 0))
+        assert _radius_dimension_value(dim) == 100.0
+
+    def test_radius_collinear_returns_none(self):
+        dim = SimpleNamespace(ArcPoint1=_pt(0, 0), ArcPoint2=_pt(1, 0), ArcPoint3=_pt(2, 0))
+        assert _radius_dimension_value(dim) is None
+
+    def test_angle_is_smaller_of_two_sides(self):
+        dim = SimpleNamespace(Origin=_pt(0, 0), Point1=_pt(1, 0), Point2=_pt(0, 1))
+        assert _angle_dimension_value(dim) == 90.0
+        dim = SimpleNamespace(Origin=_pt(0, 0), Point1=_pt(1, 0), Point2=_pt(1, -0.0001))
+        assert _angle_dimension_value(dim) < 1

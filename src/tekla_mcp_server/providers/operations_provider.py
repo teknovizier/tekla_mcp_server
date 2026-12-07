@@ -47,7 +47,7 @@ from tekla_mcp_server.tekla.utils import (
     get_all_rebar_items,
     get_oriented_box,
     get_parts_in_extent,
-    global_work_plane,
+    WorkPlaneScope,
     require_selection_filter,
     ensure_macro_installed,
     wait_for_macro,
@@ -211,7 +211,7 @@ def _embed_sample_points(embed: TeklaAssembly, work_plane_handler: Any) -> Float
 
     Args:
         embed: Embedded-detail assembly
-        work_plane_handler: Handler from `global_work_plane`
+        work_plane_handler: Handler from `WorkPlaneScope`
 
     Returns:
         Points in global coordinates, shape (n, 3)
@@ -239,7 +239,7 @@ def _check_element_bounding_box_embeds(
         element: Host assembly
         target_assembly_guids: Assemblies counted as attached
         tolerance: Bounding box tolerance
-        work_plane_handler: Handler from `global_work_plane`
+        work_plane_handler: Handler from `WorkPlaneScope`
 
     Returns:
         Tuple of (orphaned embeds, evaluated GUIDs) with deduplicated GUIDs
@@ -705,7 +705,7 @@ def check_for_orphans(
 
         # Sample points and solids must share one coordinate system
         ev_keys: set[str] | set[int]
-        with global_work_plane(model) as work_plane_handler:
+        with WorkPlaneScope(model) as work_plane_handler:
             if mode == "subassemblies":
                 orphans, ev_keys = _check_element_bounding_box_embeds(parent_assembly, {parent_assembly.guid}, tolerance, work_plane_handler)
             else:  # "rebars"
@@ -1377,7 +1377,7 @@ class _NearbyContext:
         Start an empty cache.
 
         Args:
-            handler: Work plane handler from `global_work_plane`
+            handler: Work plane handler from `WorkPlaneScope`
             filter_name: Saved selection filter neighbours must match, None for all
         """
         self._handler = handler
@@ -1693,7 +1693,7 @@ def _find_nearby(
     Args:
         sources: Source parts (part mode) or top-level assemblies (assembly mode)
         mode: 'part' or 'assembly'
-        handler: Work plane handler from `global_work_plane`
+        handler: Work plane handler from `WorkPlaneScope`
         radius: Search radius in mm
         limit: Neighbours returned per source
         offset: Neighbours skipped per source before the first one returned
@@ -1853,7 +1853,7 @@ def find_nearby_elements(
     if filter_name:
         require_selection_filter(filter_name)
     sources, skipped = _resolve_nearby_sources(guids, mode)
-    with global_work_plane(TeklaModel()) as handler:
+    with WorkPlaneScope(TeklaModel()) as handler:
         entries = _find_nearby(sources, mode, handler, radius_mm, limit, offset, touch_tolerance_mm, include_embeds, skip_own_assembly, filter_name or None, skipped)
 
     logger.info("find_nearby_elements(%s): sources=%d, skipped=%d, radius=%.1f", mode, len(entries), len(skipped), radius_mm)

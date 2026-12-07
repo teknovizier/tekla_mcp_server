@@ -1063,3 +1063,37 @@ class TestPlacementNumbering:
         with pytest.raises(RuntimeError, match="Modify"):
             setattr(wrapper(model_object), setter, NumberingSeries(prefix="Z", start_number=99))
         assert (series.Prefix, series.StartNumber) == before
+
+
+class TestSetUserPropertyVerification:
+    """The wrapper hands the checks to `Uda` and `verify=False` bypasses them."""
+
+    def test_verified_write_goes_through_uda(self):
+        raw = MagicMock()
+        with patch.object(model_object_module, "Uda") as uda_class:
+            uda_class.return_value.write.return_value = True
+            assert TeklaModelObject(raw).set_user_property("COMMENT", "x") is True
+
+        uda_class.assert_called_once_with(raw.GetUserProperty, raw.SetUserProperty)
+        uda_class.return_value.write.assert_called_once_with("COMMENT", "x")
+
+    def test_check_failure_reaches_the_caller(self):
+        with patch.object(model_object_module, "Uda") as uda_class:
+            uda_class.return_value.write.side_effect = ValueError("cut")
+            with pytest.raises(ValueError, match="cut"):
+                TeklaModelObject(MagicMock()).set_user_property("COMMENT", "x")
+
+    def test_unsupported_type_is_refused_first(self):
+        with patch.object(model_object_module, "Uda") as uda_class:
+            with pytest.raises(TypeError):
+                TeklaModelObject(MagicMock()).set_user_property("COMMENT", [1])  # type: ignore[arg-type]
+        uda_class.assert_not_called()
+
+    def test_verify_off_writes_directly(self):
+        raw = MagicMock()
+        raw.SetUserProperty.return_value = True
+        with patch.object(model_object_module, "Uda") as uda_class:
+            assert TeklaModelObject(raw).set_user_property("N" * 30, "x", verify=False) is True
+        uda_class.assert_not_called()
+        raw.SetUserProperty.assert_called_once_with("N" * 30, "x")
+        raw.GetUserProperty.assert_not_called()

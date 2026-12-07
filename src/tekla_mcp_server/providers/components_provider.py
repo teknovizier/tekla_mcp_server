@@ -18,7 +18,7 @@ from tekla_mcp_server.providers.operations_provider import run_macro
 from tekla_mcp_server.tekla.wrappers.model import TeklaModel
 from tekla_mcp_server.tekla.component_handlers import HandlerRegistry
 from tekla_mcp_server.tekla.loader import CustomPart, Int32, Part
-from tekla_mcp_server.tekla.utils import ensure_macro_installed, ensure_transformation_plane, find_catalog_component, get_wall_pairs, insert_component, insert_detail, wait_for_macro
+from tekla_mcp_server.tekla.utils import ensure_macro_installed, ensure_transformation_plane, find_catalog_component, get_wall_pairs, insert_component, insert_detail, wait_for_macro, InsertReport
 
 
 components_provider = LocalProvider()
@@ -48,6 +48,7 @@ def _manage_components_on_selected_objects(
     component: BaseComponent,
     custom_properties_errors: list[str] | None = None,
     *args: Any,
+    report: InsertReport | None = None,
     **kwargs: Any,
 ) -> ToolResult:
     """
@@ -58,6 +59,7 @@ def _manage_components_on_selected_objects(
         component: Component to apply
         custom_properties_errors: Custom property errors
         *args: Extra callback args
+        report: Collects refused and childless inserts, for a callback that takes it
         **kwargs: Extra callback kwargs
 
     Returns:
@@ -69,7 +71,7 @@ def _manage_components_on_selected_objects(
     model = TeklaModel()
     selected_objects = model.get_selected_objects()
     if component.component_type in [ComponentType.DETAIL, ComponentType.COMPONENT]:
-        return _process_detail_or_component(selected_objects, callback, model, component, custom_properties_errors, *args, **kwargs)
+        return _process_detail_or_component(selected_objects, callback, model, component, custom_properties_errors, *args, report=report, **kwargs)
     elif component.component_type in [ComponentType.SEAM, ComponentType.CONNECTION]:
         return _process_seam_or_connection(selected_objects, callback, model, component, custom_properties_errors, *args, **kwargs)
     raise ValueError(f"Unsupported component type: {component.component_type}")
@@ -82,6 +84,7 @@ def _process_detail_or_component(
     component: BaseComponent,
     custom_properties_errors: list[str] | None = None,
     *args: Any,
+    report: InsertReport | None = None,
     **kwargs: Any,
 ) -> ToolResult:
     """
@@ -94,6 +97,7 @@ def _process_detail_or_component(
         component: Component to apply
         custom_properties_errors: Custom property errors
         *args: Extra callback args
+        report: Collects refused and childless inserts, passed on to the callback
         **kwargs: Extra callback kwargs
 
     Returns:
@@ -113,7 +117,8 @@ def _process_detail_or_component(
         # beam rejected by a handler) does not abort the whole batch and discard
         # the components already inserted for earlier elements.
         try:
-            success = callback(model, component, selected_object, *args, **kwargs)
+            callback_kwargs = {**kwargs, **({} if report is None else {"report": report})}
+            success = callback(model, component, selected_object, *args, **callback_kwargs)
             if success:
                 processed_components_count += success
         except Exception as e:
@@ -133,7 +138,8 @@ def _process_detail_or_component(
     elif processed_components_count and errors:
         status = "partial"
     elif processed_components_count:
-        status = "success"
+        # A host Tekla refused is a partial result, a childless component is valid for some components and stays a success
+        status = "partial" if report is not None and report.refused else "success"
     elif errors:
         # Every object failed, which is an error, not just a call that had nothing to do
         status = "error"
@@ -151,6 +157,17 @@ def _process_detail_or_component(
     }
     if commit_success is not None:
         result["commit_success"] = commit_success
+    # The notes go in before the ToolResult exists, as its text content is rendered from them at creation
+    if report is not None:
+        messages = []
+        if report.refused:
+            result["refused_components"] = report.refused
+            messages.append("Tekla refused some inserts, see `refused_components` for the reason (an existing component of the same name or a plain failure)")
+        if report.empty:
+            result["empty_components"] = report.empty
+            messages.append("Some components were inserted with no children, which is valid for some components but check them if that is unexpected")
+        if messages:
+            result["message"] = ". ".join(messages)
     return ToolResult(structured_content=result)
 
 
@@ -235,7 +252,7 @@ def _process_seam_or_connection(
 
 
 @ensure_transformation_plane
-def _put_single_component(model: TeklaModel, component: BaseComponent, selected_object: Any, *args: Any) -> int:
+def _put_single_component(model: TeklaModel, component: BaseComponent, selected_object: Any, *args: Any, report: InsertReport | None = None) -> int:
     """
     Insert a component into one object.
 
@@ -244,6 +261,7 @@ def _put_single_component(model: TeklaModel, component: BaseComponent, selected_
         component: Component to insert
         selected_object: Host object
         *args: Unused extra args
+        report: Collects refused and childless inserts
 
     Returns:
         Number of inserted components
@@ -255,14 +273,14 @@ def _put_single_component(model: TeklaModel, component: BaseComponent, selected_
         context = handler.pre_process(component, selected_object)
 
     if component.number == -1:
-        counter = int(insert_detail(selected_object, component, selected_object.GetCoordinateSystem().Origin))
+        counter = int(insert_detail(selected_object, component, selected_object.GetCoordinateSystem().Origin, report=report))
         logger.debug("Inserted %s custom detail components", counter)
     else:
-        counter = int(insert_component(selected_object, component))
+        counter = int(insert_component(selected_object, component, report))
         logger.debug("Inserted %s components", counter)
 
     if handler and hasattr(handler, "post_process"):
-        counter = handler.post_process(component, selected_object, counter, context)
+        counter = handler.post_process(component, selected_object, counter, context, report)
 
     return counter
 
@@ -328,7 +346,7 @@ def put_components(
             raise ValueError(f"Component '{component.name}' is neither in `tekla://components` nor in Tekla's component catalog")
         component.name = catalog_name
 
-    result = _manage_components_on_selected_objects(_put_single_component, component)
+    result = _manage_components_on_selected_objects(_put_single_component, component, report=InsertReport())
     return result
 
 

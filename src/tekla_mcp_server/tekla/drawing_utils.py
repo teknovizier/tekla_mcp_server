@@ -2,12 +2,14 @@
 Drawing utility helpers for Tekla MCP server.
 """
 
+import math
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from tekla_mcp_server.tekla.wrappers.model import TeklaModel
 
 from tekla_mcp_server.config import get_tolerance
+from tekla_mcp_server.geometry import EPSILON
 from tekla_mcp_server.init import logger
 from tekla_mcp_server.models import StringFilterOption, StringMatchType
 from tekla_mcp_server.geometry import BBox
@@ -162,15 +164,135 @@ def extract_annotation_content(obj: Any, category: str, model: "TeklaModel | Non
             # Confirmed live: Text.TextString holds the note string.
             info["content"] = getattr(obj, "TextString", None) or None
         elif category == "dimensions":
-            # Confirmed live: StraightDimension(Set) and AngleDimension all expose
-            # `.Distance` (float). `.Value` is a ContainerElement, not a number.
-            # Report the magnitude - a linear dimension is shown unsigned. For an
-            # AngleDimension this is the dimension-line distance, not the angle.
-            dist = getattr(obj, "Distance", None)
-            info["value"] = round(abs(float(dist)), 1) if dist is not None else None
+            # The measured length comes from the Start/End points. Radius is in mm and
+            # angle in degrees. Curved dimensions (orthogonal and radial) show the arc length.
+            if isinstance(obj, StraightDimensionSet):
+                lengths: list[float] = []
+                enum = obj.GetObjects()
+                while enum.MoveNext():
+                    length = _straight_dimension_length(enum.Current)
+                    if length is not None:
+                        lengths.append(length)
+                info["values"] = lengths
+                info["value"] = round(sum(lengths), 1) if lengths else None
+            elif isinstance(obj, StraightDimension):
+                info["value"] = _straight_dimension_length(obj)
+            elif isinstance(obj, (CurvedDimensionSetOrthogonal, CurvedDimensionSetRadial)):
+                pts = [(p.X, p.Y) for p in obj.DimensionPoints]
+                lengths = _curved_dimension_lengths(obj, pts)
+                info["values"] = lengths
+                info["value"] = round(sum(lengths), 1) if lengths else None
+            elif isinstance(obj, (CurvedDimensionOrthogonal, CurvedDimensionRadial)):
+                lengths = _curved_dimension_lengths(obj, [(obj.StartPoint.X, obj.StartPoint.Y), (obj.EndPoint.X, obj.EndPoint.Y)])
+                info["value"] = lengths[0] if lengths else None
+            elif isinstance(obj, RadiusDimension):
+                info["value"] = _radius_dimension_value(obj)
+            elif isinstance(obj, AngleDimension):
+                info["value"] = _angle_dimension_value(obj)
+            else:
+                info["value"] = None
     except Exception as e:
         logger.debug("extract_annotation_content failed for %s: %s", type(obj).__name__, e)
     return info
+
+
+def _curved_dimension_lengths(dim: Any, points: list[tuple[float, float]]) -> list[float]:
+    """
+    Arc lengths between consecutive dimension points of a curved dimension.
+
+    The arc is the circle through `ArcPoint1..3`, spanning from `ArcPoint1` to
+    `ArcPoint3` via `ArcPoint2`. Both curved orthogonal and curved radial
+    dimensions show the length along that arc.
+
+    Args:
+        dim: A curved dimension or curved dimension set.
+        points: Dimension points as (x, y), in any order.
+
+    Returns:
+        Segment lengths rounded to 0.1, or an empty list if the arc points are collinear.
+    """
+    a1, a2, a3 = ((p.X, p.Y) for p in (dim.ArcPoint1, dim.ArcPoint2, dim.ArcPoint3))
+    cross = (a2[0] - a1[0]) * (a3[1] - a1[1]) - (a2[1] - a1[1]) * (a3[0] - a1[0])
+    if abs(cross) < EPSILON:
+        return []
+    # Circumcentre of the three arc points
+    d = 2 * (a1[0] * (a2[1] - a3[1]) + a2[0] * (a3[1] - a1[1]) + a3[0] * (a1[1] - a2[1]))
+    s1, s2, s3 = (x * x + y * y for x, y in (a1, a2, a3))
+    cx = (s1 * (a2[1] - a3[1]) + s2 * (a3[1] - a1[1]) + s3 * (a1[1] - a2[1])) / d
+    cy = (s1 * (a3[0] - a2[0]) + s2 * (a1[0] - a3[0]) + s3 * (a2[0] - a1[0])) / d
+    radius = math.dist(a1, (cx, cy))
+    direction = 1 if cross > 0 else -1
+
+    def sweep(point: tuple[float, float]) -> float:
+        # Angle travelled from ArcPoint1 to the point, along the arc direction
+        delta = math.atan2(point[1] - cy, point[0] - cx) - math.atan2(a1[1] - cy, a1[0] - cx)
+        return (delta * direction) % (2 * math.pi)
+
+    positions = sorted(sweep(p) for p in points)
+    return [round(radius * (b - a), 1) for a, b in zip(positions, positions[1:])]
+
+
+def _radius_dimension_value(dim: Any) -> float | None:
+    """
+    Radius of a `RadiusDimension` from the circle through its three arc points.
+
+    Args:
+        dim: A `RadiusDimension`.
+
+    Returns:
+        The radius rounded to 0.1, or None if the points are collinear.
+    """
+    pts = [dim.ArcPoint1, dim.ArcPoint2, dim.ArcPoint3]
+    a, b, c = (math.dist((pts[i].X, pts[i].Y), (pts[j].X, pts[j].Y)) for i, j in ((1, 2), (0, 2), (0, 1)))
+    # Triangle area via the cross product, circumradius R = abc / 4S
+    area = abs((pts[1].X - pts[0].X) * (pts[2].Y - pts[0].Y) - (pts[2].X - pts[0].X) * (pts[1].Y - pts[0].Y)) / 2
+    if area < EPSILON:
+        return None
+    return round(a * b * c / (4 * area), 1)
+
+
+def _angle_dimension_value(dim: Any) -> float:
+    """
+    Angle of an `AngleDimension` in degrees between Origin->Point1 and Origin->Point2.
+
+    Args:
+        dim: An `AngleDimension`.
+
+    Returns:
+        The angle rounded to 0.01.
+    """
+    o, p1, p2 = dim.Origin, dim.Point1, dim.Point2
+    a1 = math.atan2(p1.Y - o.Y, p1.X - o.X)
+    a2 = math.atan2(p2.Y - o.Y, p2.X - o.X)
+    diff = abs(math.degrees(a1 - a2)) % 360
+    return round(min(diff, 360 - diff), 2)
+
+
+def _straight_dimension_length(dim: Any) -> float | None:
+    """
+    Measured length of a straight dimension from its Start/End points.
+
+    The points are projected onto the dimension direction (perpendicular to
+    `UpDirection`) so any stray offset component is ignored.
+
+    Args:
+        dim: A `StraightDimension`.
+
+    Returns:
+        The length rounded to 0.1, or None if the points are unavailable.
+    """
+    start, end = dim.StartPoint, dim.EndPoint
+    if start is None or end is None:
+        return None
+    vx, vy, vz = end.X - start.X, end.Y - start.Y, end.Z - start.Z
+    up = getattr(dim, "UpDirection", None)
+    if up is not None:
+        norm = (up.X**2 + up.Y**2 + up.Z**2) ** 0.5
+        if norm > 0:
+            # Remove the component along the offset direction
+            dot = (vx * up.X + vy * up.Y + vz * up.Z) / norm
+            vx, vy, vz = vx - dot * up.X / norm, vy - dot * up.Y / norm, vz - dot * up.Z / norm
+    return round((vx**2 + vy**2 + vz**2) ** 0.5, 1)
 
 
 def _extract_mark_text(mark: Any) -> str | None:
@@ -249,9 +371,9 @@ def render_content_elements(content: Any) -> str:
     return "".join(parts)
 
 
-def _extract_mark_target(mark: Any, model: "TeklaModel") -> str | None:
+def resolve_mark_target_object(mark: Any, model: "TeklaModel") -> Any | None:
     """
-    GUID of the model object a mark points at.
+    Model object a mark points at.
 
     A drawing mark associates to its model object via `GetRelatedObjects()`,
     which yields drawing-side objects: the mark's own LeaderLine (no model
@@ -259,15 +381,14 @@ def _extract_mark_target(mark: Any, model: "TeklaModel") -> str | None:
 
     The drawing-side GUID is always zero, so the integer
     ModelIdentifier.ID is resolved to a model object via
-    TeklaModel.get_object_by_id() (which can take an integer), and that
-    object's own (non-zero) GUID is returned.
+    TeklaModel.get_object_by_id() (which can take an integer).
 
     Args:
         mark: A Tekla.Structures.Drawing mark object.
-        model: Model used to resolve the integer ID to a GUID.
+        model: Model used to resolve the integer ID to a model object.
 
     Returns:
-        The target object's GUID string, or None when the mark points at no
+        The target ModelObject, or None when the mark points at no
         resolvable model object (e.g. WeldMark) or the call fails.
     """
     try:
@@ -293,10 +414,35 @@ def _extract_mark_target(mark: Any, model: "TeklaModel") -> str | None:
             model_obj = model.get_object_by_id(obj_id)
             if model_obj is None:
                 continue
-            return model_obj.Identifier.GUID.ToString()
+            return model_obj
     except Exception as e:
         logger.debug("Failed to resolve mark target for %s: %s", type(mark).__name__, e)
     return None
+
+
+def _extract_mark_target(mark: Any, model: "TeklaModel") -> str | None:
+    """
+    GUID of the model object a mark points at.
+
+    Resolves the target via `resolve_mark_target_object` and returns that
+    object's own (non-zero) GUID.
+
+    Args:
+        mark: A Tekla.Structures.Drawing mark object.
+        model: Model used to resolve the integer ID to a GUID.
+
+    Returns:
+        The target object's GUID string, or None when the mark points at no
+        resolvable model object (e.g. WeldMark) or the call fails.
+    """
+    model_obj = resolve_mark_target_object(mark, model)
+    if model_obj is None:
+        return None
+    try:
+        return model_obj.Identifier.GUID.ToString()
+    except Exception as e:
+        logger.debug("Failed to read GUID of mark target for %s: %s", type(mark).__name__, e)
+        return None
 
 
 def matches_string_filter(value: str, filter_option: StringFilterOption | None) -> bool:

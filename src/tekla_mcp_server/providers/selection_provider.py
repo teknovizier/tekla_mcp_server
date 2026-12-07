@@ -115,18 +115,30 @@ def select_elements_by_filter(
     """
     Selects model objects matching a filter tree.
 
-    A condition uses either `field` (e.g. 'part.profile', 'assembly.prefix', 'bolt.size') or `attribute` (a UDA
-    of `category`, or a report property such as 'MAINPART.CLASS_ATTR' with category 'template'). A list value
-    matches any of its values, or none of them for a negative operator. A condition on a category tied to one
-    object type, such as 'part' or 'bolt', is ignored for the other object types: 'all' groups skip it and
-    'any' groups do not match through it. A type that no condition applies to is rejected instead of being
-    selected whole, so list only the types the filter is about. 'object.type' conditions make groups depend on the type. Assembly conditions
-    also apply to the parts of the assembly. 'part.element_type' takes element type names such as 'Wall'
-    or their keys such as 'CONCRETE_WALL', in any case, and matches their Tekla classes. Fields with readable values (e.g. 'bolt.site_workshop': 'site' or
-    'workshop') accept only 'Is Equal' and 'Is Not Equal'. '*' and '?' in a text value are always Tekla wildcards, so 'Is Equal 400*400' also matches a profile '400*1400'. Numeric fields take numbers only, so use a list or a range instead of a wildcard.
-    Attribute names are used exactly as given and are case-sensitive, so read them first, e.g. with
-    `get_elements_properties`. Tekla allows at most 3 levels of brackets, so prefer list values over
-    'any' groups of single values.
+    A condition uses either `field` (e.g. 'part.profile', 'bolt.size') or `attribute` (a UDA of `category`,
+    or a report property such as 'MAINPART.CLASS_ATTR' with category 'template'). Attribute names are
+    case-sensitive, so read them first, e.g. with `get_elements_properties`.
+
+    Values:
+    A list value matches any of its values, or none of them for a negative operator.
+    '*', '?', '%' and '$' in a text value are Tekla wildcards, '|' is matched literally.
+    Text matching is case-sensitive. Numeric fields take numbers only, use a list or a range.
+    Fields with readable values (e.g. 'bolt.site_workshop') accept only 'Is Equal' and 'Is Not Equal'.
+    'part.element_type' takes names like 'Wall' or keys like 'CONCRETE_WALL' in any case.
+
+    Unset attributes:
+    A negative text operator ('Is Not Equal', 'Not Contains', ...) or any number comparison on a UDA skips
+    objects where it is unset. To find or include them, use 'Is Equal' '' (in an 'any' group to include).
+    Report properties (category 'template') read an unset value as 0, so they cannot be told apart.
+    Date and boolean attributes are not checked. A UDA defined with a decimal default of 0 reads as unset at 0.
+
+    Object types:
+    A condition on a category tied to one object type, such as 'part' or 'bolt', is ignored for the other
+    types: 'all' groups skip it and 'any' groups do not match through it. A type that no condition applies
+    to is rejected, so list only the types the filter is about. 'object.type' conditions make groups depend
+    on the type. Assembly conditions also apply to the parts of the assembly.
+
+    Tekla allows at most 3 levels of brackets, so prefer list values over 'any' groups of single values.
 
     ### EXAMPLES
     # Walls with a profile starting with '200'

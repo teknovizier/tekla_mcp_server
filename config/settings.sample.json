@@ -3,6 +3,10 @@
     "context_folder": "context",
     "read_only": false,
     "excluded_tags": [],
+    "drawing_api": {
+        "enabled": false,
+        "max_script_chars": 20000
+    },
     "embeddings": {
         "enabled": false,
         "embedding_model": "teknovizier/minilm-tekla-attr-embed-v1",

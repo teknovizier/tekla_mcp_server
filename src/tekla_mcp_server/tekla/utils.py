@@ -8,10 +8,10 @@ import filecmp
 import re
 import shutil
 import time
-from contextlib import contextmanager
+from dataclasses import dataclass, field
 from functools import wraps, lru_cache
 from typing import Any, Literal
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from pathlib import Path
 
 
@@ -55,6 +55,20 @@ from tekla_mcp_server.utils import log_function_call
 
 from tekla_mcp_server.tekla.wrappers.model import TeklaModel
 from tekla_mcp_server.tekla.wrappers.model_object import TeklaModelObject, TeklaAssembly, TeklaPart, TeklaReinforcement, wrap_model_object, wrap_model_objects
+
+
+@dataclass
+class InsertReport:
+    """
+    Outcome notes for component inserts that need a look.
+
+    Attributes:
+        empty: Components Tekla accepted but that have no children (name, guid, host_guid)
+        refused: Inserts Tekla refused (name, host_guid, reason: 'already_exists' or 'insert_failed')
+    """
+
+    empty: list[dict[str, str]] = field(default_factory=list)
+    refused: list[dict[str, str]] = field(default_factory=list)
 
 
 def ensure_transformation_plane(func: Callable[..., Any]) -> Callable[..., Any]:
@@ -102,7 +116,59 @@ def ensure_transformation_plane(func: Callable[..., Any]) -> Callable[..., Any]:
     return wrapper
 
 
-def insert_detail(selected_object: ModelObject, component: BaseComponent, point: Point, reverse: bool = False) -> bool:
+def _host_has_component(host: ModelObject, comp: Any) -> bool:
+    """
+    Check whether the host already carries another component with the same name.
+
+    Args:
+        host: Object the component is attached to
+        comp: Component that was just tried
+
+    Returns:
+        True if a different component with the same name is on the host
+    """
+    get_components = getattr(host, "GetComponents", None)
+    if get_components is None:
+        return False
+    own_guid = str(comp.Identifier.GUID)
+    wanted = str(comp.Name).lower()
+    for other in get_components():
+        # A refused insert can leave its own component behind, which is not an earlier one
+        if str(other.Name).lower() == wanted and str(other.Identifier.GUID) != own_guid:
+            return True
+    return False
+
+
+def _try_insert(comp: Any, host: ModelObject, report: InsertReport | None = None) -> bool:
+    """
+    Try to insert a component and note anything unusual in the report.
+
+    A refused insert is noted as 'already_exists' when the host has the same component, else as 'refused'. Tekla 2026 SP5 can
+    also report a refused insert as a success, but a valid component can have no children too. Such a component is kept and noted.
+
+    Args:
+        comp: Detail, seam or component ready to insert
+        host: Object the component is attached to
+        report: Collects refused and childless inserts
+
+    Returns:
+        True if Tekla reported a successful insert, False otherwise
+    """
+    host_guid = str(host.Identifier.GUID)
+    if not comp.Insert():
+        if report is not None:
+            reason = "already_exists" if _host_has_component(host, comp) else "insert_failed"
+            report.refused.append({"name": str(comp.Name), "host_guid": host_guid, "reason": reason})
+        return False
+    children = comp.GetChildren()
+    if children is None or children.GetSize() == 0:
+        logger.warning("Component '%s' was inserted with no children", comp.Name)
+        if report is not None:
+            report.empty.append({"name": str(comp.Name), "guid": str(comp.Identifier.GUID), "host_guid": host_guid})
+    return True
+
+
+def insert_detail(selected_object: ModelObject, component: BaseComponent, point: Point, reverse: bool = False, report: InsertReport | None = None) -> bool:
     """
     Inserts a custom detail component into a Tekla model at a specified point.
 
@@ -111,6 +177,7 @@ def insert_detail(selected_object: ModelObject, component: BaseComponent, point:
         component: The component to insert
         point: The reference point for the detail
         reverse: If True, inserts detail in reverse direction (default False)
+        report: Collects refused and childless inserts
 
     Returns:
         True if insertion was successful, False otherwise
@@ -129,7 +196,7 @@ def insert_detail(selected_object: ModelObject, component: BaseComponent, point:
             d.SetAttribute(key, value)
     d.SetReferencePoint(point)
 
-    return d.Insert()
+    return _try_insert(d, selected_object, report)
 
 
 def insert_seam(primary_object: ModelObject, secondary_object: ModelObject, component: BaseComponent, point1: Point, point2: Point) -> bool:
@@ -161,16 +228,17 @@ def insert_seam(primary_object: ModelObject, secondary_object: ModelObject, comp
             s.SetAttribute(key, value)
     s.SetInputPositions(point1, point2)
 
-    return s.Insert()
+    return _try_insert(s, primary_object)
 
 
-def insert_component(selected_object: ModelObject, component: BaseComponent) -> bool:
+def insert_component(selected_object: ModelObject, component: BaseComponent, report: InsertReport | None = None) -> bool:
     """
     Inserts a component into a Tekla model to the specified object.
 
     Args:
         selected_object: The object to attach the component to
         component: The component to insert
+        report: Collects refused and childless inserts
 
     Returns:
         True if insertion was successful, False otherwise
@@ -185,7 +253,7 @@ def insert_component(selected_object: ModelObject, component: BaseComponent) -> 
     ci = ComponentInput()
     ci.AddInputObject(selected_object)
     c.SetComponentInput(ci)
-    return c.Insert()
+    return _try_insert(c, selected_object, report)
 
 
 @log_function_call
@@ -492,24 +560,52 @@ def get_parts_in_extent(min_point: FloatArray, max_point: FloatArray, max_object
     return parts
 
 
-@contextmanager
-def global_work_plane(model: TeklaModel) -> Iterator[Any]:
+class WorkPlaneScope:
     """
-    Run a block in the global work plane and restore the previous plane afterwards.
+    Run a block in the requested work plane and restore the previous plane afterwards.
+
+    A failed restore is logged and flagged, not raised. The block has already changed the model by
+    then, and an exception would hide which elements succeeded and invite a duplicating retry.
+    Report it through `failure_note`.
 
     Args:
         model: Tekla model wrapper
+        work_plane: 'global' to switch to the global plane for the block, 'current' to keep the plane set in Tekla
 
-    Yields:
-        The work plane handler, for temporary switches inside the block
+    Raises:
+        ValueError: If `work_plane` is neither 'global' nor 'current'
     """
-    handler = model.model.GetWorkPlaneHandler()
-    saved_plane = handler.GetCurrentTransformationPlane()
-    try:
-        handler.SetCurrentTransformationPlane(TransformationPlane())
-        yield handler
-    finally:
-        handler.SetCurrentTransformationPlane(saved_plane)
+
+    def __init__(self, model: TeklaModel, work_plane: str = "global") -> None:
+        if work_plane not in ("global", "current"):
+            raise ValueError(f"work_plane must be 'global' or 'current', got {work_plane!r}")
+        self._handler = model.model.GetWorkPlaneHandler()
+        self._global = work_plane == "global"
+        self._saved: Any = None
+        self.restore_failed = False
+
+    def __enter__(self) -> Any:
+        """Switch the plane when needed and return the work plane handler, for temporary switches inside the block."""
+        if self._global:
+            self._saved = self._handler.GetCurrentTransformationPlane()
+            self._handler.SetCurrentTransformationPlane(TransformationPlane())
+        return self._handler
+
+    def __exit__(self, *exc_info: object) -> None:
+        if not self._global:
+            return
+        try:
+            self._handler.SetCurrentTransformationPlane(self._saved)
+        except Exception:
+            logger.exception("Restoring the work plane failed")
+            self.restore_failed = True
+
+    @property
+    def failure_note(self) -> str:
+        """Text to append to the result message, empty when the plane was restored."""
+        if self.restore_failed:
+            return ". The work plane could not be restored, so check the work plane set in Tekla"
+        return ""
 
 
 def get_oriented_box(part: TeklaPart, work_plane_handler: Any) -> OrientedBox | None:
@@ -520,12 +616,12 @@ def get_oriented_box(part: TeklaPart, work_plane_handler: Any) -> OrientedBox | 
     angle, but a bent PolyBeam's coordinate system follows only its first segment, so
     its own-axis box can be metres too large. The global box is then the tighter one.
 
-    Must run in the global work plane (`global_work_plane`). The part's plane is set
+    Must run in the global work plane (`WorkPlaneScope`). The part's plane is set
     only to read the solid and the global plane is set again before returning.
 
     Args:
         part: Part to measure
-        work_plane_handler: Handler from `global_work_plane`
+        work_plane_handler: Handler from `WorkPlaneScope`
 
     Returns:
         The box in global coordinates, or None when the part has no solid

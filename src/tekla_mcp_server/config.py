@@ -343,6 +343,16 @@ class Config:
         return set(tags)
 
     @property
+    def drawing_api_enabled(self) -> bool:
+        """When True, expose `invoke_drawing_api` and `run_drawing_script` (the `drawing_api_unsafe` tag). Off by default."""
+        return bool(_load_settings().get("drawing_api", {}).get("enabled", False))
+
+    @property
+    def drawing_script_max_chars(self) -> int:
+        """Largest C# script `run_drawing_script` accepts (default 20000 characters)."""
+        return int(_load_settings().get("drawing_api", {}).get("max_script_chars", 20000))
+
+    @property
     def context_folder(self) -> Path:
         """Folder containing project context markdown files."""
         folder = _load_settings().get("context_folder", "context")

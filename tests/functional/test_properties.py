@@ -25,6 +25,7 @@ from tekla_mcp_server.providers.selection_provider import select_related_element
 from tekla_mcp_server.tekla.interop import to_array_list
 from tekla_mcp_server.tekla.wrappers.model import TeklaModel
 from tekla_mcp_server.tekla.wrappers.model_object import TeklaPart
+from tekla_mcp_server.uda import ansi_encoding
 
 
 def test_set_elements_properties(model_objects):
@@ -61,6 +62,118 @@ def test_set_elements_properties_with_user_properties(model_objects):
     assert result.structured_content["status"] == "success"
     assert result.structured_content["processed_count"] == 1
     assert result.structured_content["changes_applied"]["udas"] == 2
+
+
+def _stored_udas(model_objects, key):
+    """Read the UDAs a test object holds from Tekla."""
+    TeklaModel.select_objects([model_objects[key]])
+    return get_elements_properties(mode="snapshot").structured_content["parts"][0]["user_properties"]
+
+
+def _set_uda(model_objects, key, user_properties):
+    """Set UDAs on one test object and return the tool result content."""
+    TeklaModel.select_objects([model_objects[key]])
+    return set_elements_properties(user_properties=user_properties).structured_content
+
+
+def _errors(sc):
+    """Join the reasons of every per-property error of every element."""
+    return " ".join(str(error["reason"]) for element in sc["property_errors"] for error in element["errors"])
+
+
+def test_uda_long_name_is_rejected(model_objects):
+    """A UDA name over 19 characters is reported instead of being merged with another long name."""
+    sc = _set_uda(model_objects, "test_wall1", {"MCP_TEST_COLLIDE_AAAA_ONE": "first", "MCP_TEST_COLLIDE_AAAA_TWO": "second"})
+
+    assert sc["changes_applied"]["udas"] == 0
+    assert len(sc["property_errors"][0]["errors"]) == 2
+    assert "characters long" in _errors(sc)
+    assert not [name for name in _stored_udas(model_objects, "test_wall1") if name.startswith("MCP_TEST_COLLIDE")]
+
+
+def test_uda_cut_text_is_refused_and_previous_value_kept(model_objects):
+    """Text that Tekla would cut is refused and the old value stays."""
+    assert _set_uda(model_objects, "test_wall1", {"MCP_TEST_LONGTEXT": "before"})["changes_applied"]["udas"] == 1
+
+    sc = _set_uda(model_objects, "test_wall1", {"MCP_TEST_LONGTEXT": "x" * 1000})
+
+    assert sc["changes_applied"]["udas"] == 0
+    assert "255 of 1000 characters" in _errors(sc)
+    assert "previous value was restored" in _errors(sc)
+    assert _stored_udas(model_objects, "test_wall1")["MCP_TEST_LONGTEXT"] == "before"
+
+
+def test_uda_cut_text_of_a_new_uda_is_left_unset(model_objects):
+    """A refused write of a new UDA leaves no value behind."""
+    sc = _set_uda(model_objects, "test_wall1", {"MCP_TEST_NEWLONG": "x" * 1000})
+
+    assert sc["changes_applied"]["udas"] == 0
+    assert "MCP_TEST_NEWLONG" not in _stored_udas(model_objects, "test_wall1")
+
+
+def test_uda_text_at_the_limit_is_stored(model_objects):
+    """Text of 255 characters or less is stored whole."""
+    assert _set_uda(model_objects, "test_wall1", {"MCP_TEST_AT_LIMIT": "y" * 255})["changes_applied"]["udas"] == 1
+    assert _stored_udas(model_objects, "test_wall1")["MCP_TEST_AT_LIMIT"] == "y" * 255
+
+
+def test_uda_characters_outside_the_code_page_are_refused(model_objects):
+    """Tekla keeps text in the Windows code page, a character outside every code page is refused before writing."""
+    if ansi_encoding() in (None, "cp65001"):
+        pytest.skip("The system code page can hold any character")
+
+    sc = _set_uda(model_objects, "test_wall1", {"MCP_TEST_CJK": "中文"})
+
+    assert sc["changes_applied"]["udas"] == 0
+    assert "code page" in _errors(sc)
+    assert "MCP_TEST_CJK" not in _stored_udas(model_objects, "test_wall1")
+
+
+def test_uda_names_that_fold_to_the_same_name_are_refused(model_objects):
+    """A name Tekla would fold into another name is refused instead of overwriting that UDA."""
+    encoding = ansi_encoding()
+    if encoding is None or "Ö".encode(encoding, errors="ignore"):
+        pytest.skip("The system code page keeps the umlaut")
+
+    _set_uda(model_objects, "test_wall1", {"MCP_TEST_BJALKE": "plain"})
+    sc = _set_uda(model_objects, "test_wall1", {"MCP_TEST_BJÄLKE": "umlaut"})
+
+    assert sc["changes_applied"]["udas"] == 0
+    assert _stored_udas(model_objects, "test_wall1")["MCP_TEST_BJALKE"] == "plain"
+
+
+def test_uda_empty_text_is_accepted_and_unsets(model_objects):
+    """Tekla unsets a UDA written as empty text, which is not a failure."""
+    _set_uda(model_objects, "test_wall1", {"MCP_TEST_EMPTY": "filled"})
+
+    sc = _set_uda(model_objects, "test_wall1", {"MCP_TEST_EMPTY": ""})
+
+    assert sc["changes_applied"]["udas"] == 1
+    assert "MCP_TEST_EMPTY" not in _stored_udas(model_objects, "test_wall1")
+
+
+def test_uda_unset_values_remove_the_uda(model_objects):
+    """The values the rollback writes for a new UDA make Tekla drop it, whatever its type."""
+    values = {"MCP_TEST_UNSET_I": 5, "MCP_TEST_UNSET_F": 2.5, "MCP_TEST_UNSET_S": "x"}
+    assert _set_uda(model_objects, "test_wall1", values)["changes_applied"]["udas"] == 3
+    assert set(values) <= set(_stored_udas(model_objects, "test_wall1"))
+
+    TeklaModel.select_objects([model_objects["test_wall1"]])
+    result = clear_elements_udas(uda_names=list(values))
+
+    assert result.structured_content["cleared_udas_count"] == 3
+    assert not set(values) & set(_stored_udas(model_objects, "test_wall1"))
+
+
+def test_uda_option_index_is_stored_and_resolved_by_tekla(model_objects):
+    """An option list UDA takes the index of its entry, which Tekla resolves to the label."""
+    sc = _set_uda(model_objects, "test_wall1", {"EN1090_EXC_PART": 1})
+
+    assert sc["changes_applied"]["udas"] == 1
+    TeklaModel.select_objects([model_objects["test_wall1"]])
+    part = get_elements_properties(report_props_definitions=["EN1090_EXC_PART"]).structured_content["parts"][0]
+    assert part["user_properties"]["EN1090_EXC_PART"] == 1
+    assert part["report_properties"][0]["value"] == "EXC2"
 
 
 def test_get_elements_properties_contains_required_fields(model_objects):
@@ -949,7 +1062,7 @@ def test_compare_content_mirrors_structured_content(model_objects):
 def test_clear_elements_udas_all(model_objects):
     """Set a UDA then clear all UDAs, expect the cleared count to be > 0."""
     TeklaModel.select_objects([model_objects["test_wall1"]])
-    set_elements_properties(user_properties={"MCP_TEST_UDA_TO_CLEAR": "ToBeCleared"})
+    set_elements_properties(user_properties={"MCP_TEST_UDA_CLEAR": "ToBeCleared"})
 
     TeklaModel.select_objects([model_objects["test_wall1"]])
     result = clear_elements_udas()

@@ -9,7 +9,9 @@ This guide covers all configuration files and environment variables.
 | `tekla_path` | **required** | Tekla Structures binary directory, e.g. `C:\Program Files\Tekla Structures\2022.0\bin`. The server fails to start without it. |
 | `context_folder` | `context` | Path to the folder with markdown files. Their contents can be accessed by LLM via `project://context` MCP resource to provide context like project design requirements, element naming conventions, etc. A relative path is resolved against the config directory, not the working directory. If the folder does not exist, `<config>/context` is used instead. |
 | `excluded_tags` | `[]` | List of tool tags to hide from the LLM. Leave empty to expose all tools. See [Tool Visibility](#tool-visibility) below. |
-| `read_only` | `false` | When `true`, shows only tools marked as read-only, the ones that never change model objects. Query, selection, view/navigation, print, export and report tools remain available. These can still write output files and install the macros and settings they run with. Anything that changes model objects is hidden. |
+| `drawing_api.enabled` | `false` | When `true`, exposes `invoke_drawing_api` and `run_drawing_script`, which can call any Tekla.Structures.Drawing method or run a C# drawing macro. See [Drawing API escape hatch](#drawing-api-escape-hatch). |
+| `drawing_api.max_script_chars` | `20000` | Largest script `run_drawing_script` accepts. |
+| `read_only` | `false` | When `true`, shows only tools marked as read-only, the ones that never change model objects. Query, selection, view/navigation, print, export and report tools remain available. These can still write output files and install the macros and settings they run with. Anything that changes model objects is hidden and refused if called by name. |
 
 ### Tool Visibility
 
@@ -28,7 +30,11 @@ When set to `true`, exposes **only** tools annotated with `readOnlyHint=true` (a
 | `properties` | Read and write element properties and UDAs |
 | `operations` | Cuts, clash checks, orphan and invalid-object checks, attaching, macros, reports, and other model operations |
 | `components` | Place and manage Tekla components |
-| `drawings` | Open, edit, print, export, and check existing drawings |
+| `drawings` | Open, edit, print, export, and check existing drawings (also on every tool below) |
+| `drawing_objects` | Drawing object handles, selection, attributes by path, move, arrange marks, insert any object, `describe_drawing_api` |
+| `drawing_annotations` | Add and edit text, marks, dimensions, level marks, symbols, graphics, links, embedded files |
+| `drawing_authoring` | Create views and drawings, view extents, rotation and shortening, layout, drawing status, plug-ins |
+| `drawing_api_unsafe` | `invoke_drawing_api` and `run_drawing_script` - disabled unless `drawing_api.enabled` is `true` |
 | `filters` | Save selection and view filters into the model's attributes folder (`create_filter`, also tagged `selection`) |
 | `modeling` | Create and modify model objects |
 
@@ -40,6 +46,16 @@ MCP resources have no tags and cannot be hidden with `excluded_tags`.
 ```
 
 Both settings compose: `excluded_tags` and `read_only` can be active simultaneously.
+
+#### Drawing API escape hatch
+
+`invoke_drawing_api` calls any public member of the `Tekla.Structures.Drawing*` namespaces and `run_drawing_script` runs a C# macro inside Tekla. Both are off by default and turned on per machine:
+
+```json
+{ "drawing_api": { "enabled": true } }
+```
+
+`run_drawing_script` refuses scripts that use the file system, processes, the network, the registry, native code or dynamic assembly loading, and without `confirm: true` it only checks and returns the script. Neither tool is read-only, so `read_only` mode refuses both even when enabled. `describe_drawing_api`, the read-only API browser, is always available.
 
 
 ### Embeddings

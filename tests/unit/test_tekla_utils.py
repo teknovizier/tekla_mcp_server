@@ -263,3 +263,82 @@ class TestFindCatalogComponent:
         with patch.object(tekla_utils, "CatalogHandler", return_value=self._catalog([], connected=False)):
             with pytest.raises(ConnectionError, match="component catalog is unavailable"):
                 tekla_utils.find_catalog_component("MeshBars")
+
+
+class TestTryInsert:
+    """Tests for `_try_insert` and its `InsertReport`."""
+
+    @staticmethod
+    def _comp(inserted: bool, children: Any, guid: str = "comp-guid", name: str = "Comp") -> MagicMock:
+        comp = MagicMock()
+        comp.Insert.return_value = inserted
+        comp.GetChildren.return_value = children
+        comp.Name = name
+        comp.Identifier.GUID = guid
+        return comp
+
+    @staticmethod
+    def _host(existing: list | None = None) -> MagicMock:
+        host = MagicMock()
+        host.Identifier.GUID = "host-guid"
+        host.GetComponents.return_value = existing or []
+        return host
+
+    @staticmethod
+    def _children(size: int) -> MagicMock:
+        children = MagicMock()
+        children.GetSize.return_value = size
+        return children
+
+    def test_component_with_children_is_not_reported(self):
+        report = tekla_utils.InsertReport()
+        assert tekla_utils._try_insert(self._comp(True, self._children(3)), self._host(), report) is True
+        assert report == tekla_utils.InsertReport()
+
+    @pytest.mark.parametrize("children_size", [0, None])
+    def test_component_without_children_is_kept_and_reported(self, children_size):
+        children = None if children_size is None else self._children(children_size)
+        comp = self._comp(True, children)
+        report = tekla_utils.InsertReport()
+        assert tekla_utils._try_insert(comp, self._host(), report) is True
+        assert report.empty == [{"name": "Comp", "guid": "comp-guid", "host_guid": "host-guid"}]
+        assert report.refused == []
+        comp.Delete.assert_not_called()
+
+    def test_refused_insert_on_a_host_with_the_same_component_is_already_exists(self):
+        earlier = self._comp(True, self._children(2), guid="earlier-guid", name="comp")
+        report = tekla_utils.InsertReport()
+        assert tekla_utils._try_insert(self._comp(False, None), self._host([earlier]), report) is False
+        assert report.refused == [{"name": "Comp", "host_guid": "host-guid", "reason": "already_exists"}]
+
+    def test_refused_insert_ignores_its_own_leftover_component(self):
+        comp = self._comp(False, None)
+        report = tekla_utils.InsertReport()
+        assert tekla_utils._try_insert(comp, self._host([comp]), report) is False
+        assert report.refused[0]["reason"] == "insert_failed"
+
+    def test_refused_insert_on_a_host_without_the_component_is_refused(self):
+        other = self._comp(True, self._children(1), guid="other-guid", name="Another")
+        report = tekla_utils.InsertReport()
+        assert tekla_utils._try_insert(self._comp(False, None), self._host([other]), report) is False
+        assert report.refused[0]["reason"] == "insert_failed"
+
+    def test_without_a_report_nothing_is_collected(self):
+        assert tekla_utils._try_insert(self._comp(False, None), self._host()) is False
+        assert tekla_utils._try_insert(self._comp(True, None), self._host()) is True
+
+
+class TestInsertHelpersPassTheReport:
+    """`insert_component` and `insert_detail` hand the host and the report to `_try_insert`."""
+
+    def test_insert_component(self):
+        host, report = MagicMock(), tekla_utils.InsertReport()
+        with patch.object(tekla_utils, "Component"), patch.object(tekla_utils, "ComponentInput"), patch.object(tekla_utils, "_try_insert", return_value=True) as try_insert:
+            assert tekla_utils.insert_component(host, MagicMock(properties=None), report) is True
+        assert try_insert.call_args.args[1:] == (host, report)
+
+    def test_insert_detail(self):
+        host, report = MagicMock(), tekla_utils.InsertReport()
+        with patch.object(tekla_utils, "Detail"), patch.object(tekla_utils, "Vector"), patch.object(tekla_utils, "_try_insert", return_value=True) as try_insert:
+            assert tekla_utils.insert_detail(host, MagicMock(properties=None), MagicMock(), report=report) is True
+        assert try_insert.call_args.args[1:] == (host, report)

@@ -17,6 +17,7 @@ import pytest
 if os.getenv("CI") == "true":
     pytest.skip("Skipping all tests (Tekla not available in CI)", allow_module_level=True)
 
+from tekla_mcp_server.uda import Uda
 from tekla_mcp_server.tekla.wrappers.model_object import TeklaAssembly, TeklaBoltGroup, TeklaBooleanPart, TeklaPart, TeklaReferenceModelObject, TeklaReinforcement, TeklaWeld
 
 pp = importlib.import_module("tekla_mcp_server.providers.properties_provider")
@@ -214,7 +215,7 @@ class TestEmptyUdaValue:
         [("text", ""), (7, -2147483648), (1.5, float(-2147483648)), (True, None), (None, None), ([1], None)],
     )
     def test_empty_value(self, value, expected):
-        result = pp._empty_uda_value(value)
+        result = Uda.empty(value)
         assert result == expected
         assert type(result) is type(expected)
 
@@ -225,7 +226,7 @@ class TestClearElementsUdasFailures:
             TeklaPart,
             "P",
             get_all_user_properties=MagicMock(return_value={"A": "x", "B": 3, "C": "y"}),
-            set_user_property=MagicMock(side_effect=lambda key, _: key != "C"),
+            set_user_property=MagicMock(side_effect=lambda key, _, **__: key != "C"),
             modify=MagicMock(return_value=True),
         )
 
@@ -295,7 +296,7 @@ class TestClearElementsUdasFailures:
 
         result = _run(pp.clear_elements_udas, [part], uda_names=["B"])
 
-        part.set_user_property.assert_called_once_with("B", float(-2147483648))
+        part.set_user_property.assert_called_once_with("B", float(-2147483648), verify=False)
         assert result["status"] == "success"
         assert result["cleared_udas_count"] == 1
         assert result["errors"] == []
@@ -388,6 +389,16 @@ class TestCopyPropertiesFromIfcCommits:
 
         assert (result["status"], result["properties_copied"], result["commit_success"]) == ("success", 1, True)
         model.commit_changes.assert_called_once()
+
+    def test_value_tekla_would_alter_is_reported_not_copied(self, model):
+        ifc, part = self._ifc_and_part()
+        part.set_user_property.side_effect = ValueError("UDA 'COMMENT' has characters Tekla cannot store in the cp1251 code page: ö")
+        with patch.object(pp.BoundingBox, "matching_tolerances", return_value=(20.0, 0.05)):
+            result = _run(pp.copy_properties_from_ifc, [ifc, part], user_properties={"IfcName": "COMMENT"})
+
+        assert result["properties_copied"] == 0
+        assert [error["reason"] for error in result["errors"]] == ["UDA 'COMMENT' has characters Tekla cannot store in the cp1251 code page: ö"]
+        assert result["errors"][0]["uda"] == "COMMENT"
 
     def test_failed_commit_is_an_error(self, model):
         model.commit_changes.return_value = False

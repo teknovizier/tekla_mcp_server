@@ -222,18 +222,19 @@ def _object_type_condition(object_types: list[str]) -> Any:
 
 def _quoted(value: str) -> str:
     """
-    Quote a text value that contains whitespace.
+    Quote a text value that contains whitespace or a pipe.
 
     Tekla splits an unquoted value at spaces into alternatives, so 'LIGHTWEIGHT BLOCK' would
-    match 'LIGHTWEIGHT' or 'BLOCK'. Quotes keep the words together.
+    match 'LIGHTWEIGHT' or 'BLOCK'. A '|' also separates alternatives, so a lone '|' would
+    become empty alternatives that match everything. Quotes keep the text together.
 
     Args:
         value: Text value
 
     Returns:
-        The value, in double quotes when it contains whitespace and is not quoted yet
+        The value, in double quotes when it contains whitespace or '|' and is not quoted yet
     """
-    if any(c.isspace() for c in value) and not (len(value) >= 2 and value[0] == value[-1] == '"'):
+    if any(c.isspace() or c == "|" for c in value) and not (len(value) >= 2 and value[0] == value[-1] == '"'):
         return f'"{value}"'
     return value
 
@@ -268,6 +269,54 @@ def _condition_expression(condition: FilterCondition) -> Any:
     # filter files store one: quoted items joined by spaces. The API's list constructor loses the quotes
     constant = StringConstantFilterExpression(" ".join(_quoted(str(v)) for v in values))
     return BinaryFilterExpression(left, STRING_MATCH_TYPE_MAPPING[StringMatchType(condition.op)], constant)
+
+
+# Negative text operators also match objects where a UDA is unset, so they get an 'is set' guard
+NEGATIVE_OPS = {
+    StringMatchType.IS_NOT_EQUAL,
+    StringMatchType.NOT_CONTAINS,
+    StringMatchType.NOT_STARTS_WITH,
+    StringMatchType.NOT_ENDS_WITH,
+}
+
+
+def _needs_set_guard(condition: FilterCondition) -> bool:
+    """
+    Tell whether a condition needs an 'attribute is set' guard.
+
+    A negative text operator matches objects where a custom attribute is unset. An unset number reads
+    as a huge value that every 'Greater' comparison matches, so all number comparisons need the guard.
+    Report properties (category 'template') read an unset value as 0, so no guard can tell it apart.
+    Date and boolean attributes get no guard.
+
+    Args:
+        condition: Validated condition
+
+    Returns:
+        True for a negative text operator or any number comparison on a UDA
+    """
+    if condition.attribute is None or condition.category == "template":
+        return False
+    return condition.kind == "numeric" or (condition.kind == "string" and condition.op in NEGATIVE_OPS)
+
+
+def _set_guard(condition: FilterCondition) -> Any:
+    """
+    Create a condition that matches only objects where the attribute has a value.
+
+    The attribute is read as text whatever its type, because an unset number reads as 0 or as a
+    value that differs from every real one, while its text is empty. Tekla's '?*' wildcard cannot
+    be used, it matches empty text too.
+
+    Args:
+        condition: Condition on a custom attribute
+
+    Returns:
+        `BinaryFilterExpression` matching a non-empty text value
+    """
+    category_class = getattr(loader, CATEGORIES[condition.category])
+    left = getattr(category_class, CUSTOM_MEMBERS["string"])(condition.attribute)
+    return BinaryFilterExpression(left, StringOperatorType.IS_NOT_EQUAL, StringConstantFilterExpression(""))
 
 
 def _alternatives(node: FilterNode) -> list[list[Any]]:
@@ -311,6 +360,9 @@ def _add_chains(collection: BinaryFilterExpressionCollection, chains: list[list[
                 collection.Add(BinaryFilterExpressionItem(group, operator))
                 depth = max(depth, group_depth)
             elif isinstance(item, FilterCondition):
+                # The guard joins with AND, so the chain keeps its meaning and no bracket level is added
+                if _needs_set_guard(item):
+                    collection.Add(BinaryFilterExpressionItem(_set_guard(item), and_))
                 collection.Add(BinaryFilterExpressionItem(_condition_expression(item), operator))
             else:
                 collection.Add(BinaryFilterExpressionItem(item, operator))

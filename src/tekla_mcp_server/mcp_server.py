@@ -32,11 +32,15 @@ from tekla_mcp_server.providers import (
     components_provider,
     drawings_provider,
     modeling_provider,
+    drawing_objects_provider,
+    annotations_provider,
+    drawing_authoring_provider,
+    drawing_api_provider,
 )
 
 
 class ReadOnlyToolFilter(Transform):
-    """Shows only tools marked as read-only to the LLM.
+    """Allows only tools marked as read-only, hiding them from the listing and refusing direct calls.
 
     A tool with no annotations (or readOnlyHint unset) is hidden, so a
     tool that someone forgets to annotate never silently leaks into read-only mode.
@@ -54,6 +58,23 @@ class ReadOnlyToolFilter(Transform):
         """
         return [t for t in tools if t.annotations and t.annotations.read_only_hint]
 
+    async def get_tool(self, name, call_next, *, version=None):
+        """
+        Refuse tools that are not read-only when they are called by name.
+
+        Args:
+            name: Requested tool name
+            call_next: Resolver of the next transform
+            version: Optional version filter
+
+        Returns:
+            The tool if it is read-only, None otherwise
+        """
+        tool = await call_next(name, version=version)
+        if tool is None or not (tool.annotations and tool.annotations.read_only_hint):
+            return None
+        return tool
+
 
 mcp = FastMCP("Tekla MCP Server")
 
@@ -68,6 +89,10 @@ mcp.add_provider(operations_provider)
 mcp.add_provider(components_provider)
 mcp.add_provider(drawings_provider)
 mcp.add_provider(modeling_provider)
+mcp.add_provider(drawing_objects_provider)
+mcp.add_provider(annotations_provider)
+mcp.add_provider(drawing_authoring_provider)
+mcp.add_provider(drawing_api_provider)
 
 
 # Run the MCP server locally
@@ -97,7 +122,10 @@ if __name__ == "__main__":
         mcp.add_transform(ReadOnlyToolFilter())
         logger.info("Read-only mode: only read-only tools shown")
 
-    disabled = get_config().excluded_tags
+    disabled = set(get_config().excluded_tags)
+    if not get_config().drawing_api_enabled:
+        # invoke_drawing_api / run_drawing_script stay off unless settings.json turns them on
+        disabled.add("drawing_api_unsafe")
     if disabled:
         mcp.disable(tags=disabled)
         logger.info("Disabled tools with tags: %s", disabled)

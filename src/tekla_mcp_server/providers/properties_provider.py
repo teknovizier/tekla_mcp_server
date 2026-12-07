@@ -15,6 +15,7 @@ from pydantic import Field
 
 from tekla_mcp_server.config import get_tolerance
 from tekla_mcp_server.init import logger
+from tekla_mcp_server.uda import Uda
 from tekla_mcp_server.utils import mcp_handler
 from tekla_mcp_server.tekla.wrappers.model import TeklaModel
 from tekla_mcp_server.tekla.wrappers.model_object import (
@@ -269,7 +270,12 @@ def set_elements_properties(
     assembly_prefix: Annotated[str | None, Field(description="Assembly numbering prefix")] = None,
     assembly_start_number: Annotated[int | None, Field(description="Assembly start number")] = None,
     phase: Annotated[int | None, Field(description="Phase number (1, 2, 3, etc.)")] = None,
-    user_properties: Annotated[dict[str, Any], Field(description="Dictionary of user-defined attribute names and values")] = {},
+    user_properties: Annotated[
+        dict[str, Any],
+        Field(
+            description="Dictionary of user-defined attribute names (up to 19 characters) and values. Pass numbers for number UDAs and strings for text UDAs. An option list UDA takes the 0-based index of its entry"
+        ),
+    ] = {},
     bolt_standard: Annotated[str | None, Field(description="Bolts only: bolt standard from the bolt catalog (e.g. '7990')")] = None,
     bolt_size: Annotated[float | None, Field(description="Bolts only: bolt diameter in mm, must exist for the bolt standard in the catalog")] = None,
     bolt_cut_length: Annotated[float | None, Field(description="Bolts only: cut length in mm, how far the bolt reaches to find the parts it connects", ge=0)] = None,
@@ -299,6 +305,11 @@ def set_elements_properties(
     `get_elements_properties` returns for welds.
     A given property that does not apply to a selected object type is left out for that type and listed in
     `ignored_parameters` with the types it was ignored for.
+    UDA names are limited to 19 characters and text values to 255 (Tekla 2026). Tekla keeps text in
+    the Windows code page of the machine, so characters outside it are refused. A UDA that Tekla would not store as given
+    is reported in `property_errors` and keeps its previous value.
+    Tekla keeps text and numbers of a UDA separately, so pass a number for a number UDA and a string for a text UDA.
+    An option list UDA takes the 0-based index of its entry as an integer, its label would be stored as text and show blank.
     """
     selected_objects = TeklaModel().get_selected_objects()
     bolt_values_given = any(v is not None for v in (bolt_standard, bolt_size))
@@ -1043,29 +1054,6 @@ def compare_elements(
     return ToolResult(structured_content=result)
 
 
-def _empty_uda_value(value: Any) -> str | int | float | None:
-    """
-    Return the value that clears a UDA of the same type as `value`.
-
-    Tekla treats an empty string and the minimum 32-bit integer as an unset UDA.
-
-    Args:
-        value: Current UDA value
-
-    Returns:
-        The empty value for the UDA type, or None when the type is not supported
-    """
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, str):
-        return ""
-    if isinstance(value, int):
-        return -2147483648
-    if isinstance(value, float):
-        return float(-2147483648)
-    return None
-
-
 @properties_provider.tool(tags={"properties"}, annotations={"readOnlyHint": False, "destructiveHint": True})
 @mcp_handler(scope="tool")
 def clear_elements_udas(
@@ -1103,10 +1091,11 @@ def clear_elements_udas(
 
             elem_cleared = 0
             for key in target_keys:
-                empty_value = _empty_uda_value(user_props[key])
+                empty_value = Uda.empty(user_props[key])
                 if empty_value is None:
                     elem_errors.append(f"'{key}': unsupported UDA value type {type(user_props[key]).__name__}")
-                elif selected_object.set_user_property(key, empty_value):
+                # No read-back here, Tekla may report an unset UDA differently from the empty value written
+                elif selected_object.set_user_property(key, empty_value, verify=False):
                     elem_cleared += 1
                 else:
                     elem_errors.append(f"'{key}': SetUserProperty failed")

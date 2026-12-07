@@ -64,6 +64,25 @@ class TestLiftingAnchorsHandler:
         with pytest.raises(ValueError, match="too short"):
             handler.calculate_anchor_placement(900.0, 1000.0, 500.0, 4)
 
+    @pytest.mark.parametrize("number_of_anchors", [2, 4])
+    @pytest.mark.parametrize("cog_x", [1000.0, 5000.0])
+    def test_calculate_anchor_placement_off_center_cog_keeps_edge_distance(self, handler, cog_x, number_of_anchors):
+        """An off-center COG must never give a distance below the minimum edge distance."""
+        start, end, _ = handler.calculate_anchor_placement(300.0, 6000.0, cog_x, number_of_anchors)
+        assert start >= 300.0
+        assert end >= 300.0
+
+    @pytest.mark.parametrize("number_of_anchors", [2, 4])
+    def test_calculate_anchor_placement_centered_cog_with_float_noise_is_symmetric(self, handler, number_of_anchors):
+        """Float noise in the COG must not shift one side by a whole rounding step."""
+        start, end, _ = handler.calculate_anchor_placement(360.0, 8000.0, 4000.0000000000005, number_of_anchors)
+        assert start == end
+
+    def test_calculate_anchor_placement_off_center_cog_too_short(self, handler):
+        """Clamping both sides can leave no room between the anchors - should raise ValueError."""
+        with pytest.raises(ValueError, match="too short"):
+            handler.calculate_anchor_placement(900.0, 2000.0, 100.0, 2)
+
 
 class TestHandlerRegistry:
     def test_get_returns_handler_for_lifting_anchor(self):
@@ -95,6 +114,18 @@ class TestPostProcessRecesses:
         monkeypatch.setitem(sys.modules, "tekla_mcp_server.tekla.utils", SimpleNamespace(insert_component=MagicMock(return_value=True)))
         count = handler.post_process(component=None, selected_object="part", initial_count=inserted, context={"number_of_anchors": 2})
         assert (count, len(calls)) == (inserted, expected_calls)
+
+
+class TestPostProcessReport:
+    """The extra anchors of the 4-anchor configuration are inserted with the report."""
+
+    def test_report_is_passed_to_the_extra_insert(self, handler, monkeypatch):
+        monkeypatch.setattr(handler, "_process_recesses", lambda obj, cog: None)
+        insert = MagicMock(return_value=True)
+        monkeypatch.setitem(sys.modules, "tekla_mcp_server.tekla.utils", SimpleNamespace(insert_component=insert))
+        component, report = MagicMock(), object()
+        handler.post_process(component=component, selected_object="part", initial_count=1, context={"number_of_anchors": 4}, report=report)
+        assert insert.call_args.args == ("part", component, report)
 
 
 class TestRecessCutterCleanup:

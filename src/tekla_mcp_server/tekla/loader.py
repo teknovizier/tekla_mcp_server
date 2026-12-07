@@ -14,12 +14,12 @@ if not load_dlls():
     )
 
 
-from System import Type as SystemType, Array as SystemArray, DateTime as SystemDateTime, Double as SystemDouble, Int32
+from System import Type as SystemType, Array as SystemArray, DateTime as SystemDateTime, Double as SystemDouble, Int32, Object as SystemObject, Enum as SystemEnum
 from System.Reflection import BindingFlags
 from System.Collections import ArrayList, Hashtable
 from System.Collections.Generic import Dictionary, List
 from Tekla.Structures import Identifier, TeklaStructuresDatabaseTypeEnum, PositionTypeEnum, DetailTypeEnum, AutoDirectionTypeEnum, TeklaStructuresInfo, TeklaStructuresSettings
-from Tekla.Structures.Geometry3d import AABB, Point, Vector, LineSegment
+from Tekla.Structures.Geometry3d import AABB, CoordinateSystem, Point, Vector, LineSegment
 from Tekla.Structures.Model import (
     Model,
     ModelObject,
@@ -158,6 +158,8 @@ from Tekla.Structures.Drawing import (
 # Export everything
 __all__ = [
     "SystemType",
+    "SystemObject",
+    "SystemEnum",
     "SystemDateTime",
     "SystemDouble",
     "SystemArray",
@@ -202,6 +204,7 @@ __all__ = [
     "Position",
     "Solid",
     "TransformationPlane",
+    "CoordinateSystem",
     "ComponentInput",
     "Component",
     "CustomPart",

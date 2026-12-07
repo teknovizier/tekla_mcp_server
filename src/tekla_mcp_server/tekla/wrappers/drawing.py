@@ -6,6 +6,7 @@ from typing import Any
 
 from tekla_mcp_server.init import logger
 from tekla_mcp_server.tekla.loader import Drawing, DrawingEnumerator, Beam, BindingFlags, Dictionary
+from tekla_mcp_server.uda import Uda
 from tekla_mcp_server.utils import validate_property_type
 
 
@@ -238,6 +239,9 @@ class TeklaDrawing:
         """
         Sets a user property of the drawing.
 
+        Tekla returns True even when it stores something else, so the name and text are
+        checked, the stored value is read back and a mismatch is undone.
+
         Args:
             property_name: UDA name
             property_value: Value to set
@@ -247,9 +251,10 @@ class TeklaDrawing:
 
         Raises:
             TypeError: If the provided property type is not str, int, or float.
+            ValueError: If the value cannot be stored as given.
         """
         validate_property_type(type(property_value))
-        return self.drawing.SetUserProperty(property_name, property_value)
+        return Uda(self.drawing.GetUserProperty, self.drawing.SetUserProperty).write(property_name, property_value)
 
     def get_all_user_properties(self) -> dict[str, str | int | float]:
         """
