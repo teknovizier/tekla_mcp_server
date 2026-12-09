@@ -506,3 +506,106 @@ def modify_components(
 
     result = _manage_components_on_selected_objects(_modify_single_component, component)
     return result
+
+
+@ensure_transformation_plane
+def _apply_component_attributes(model: TeklaModel, component: BaseComponent, host: Any, comp: Any) -> bool:
+    """Set `component.properties` on one component instance, in the plane of the part that holds it."""
+    component_def = get_config().get_component_by_tekla_name(comp.Name)
+    has_schema = bool(component_def and component_def.get("custom_properties"))
+    for key, value in (component.properties or {}).items():
+        # Without a schema the attribute type is unknown, and Tekla length attributes are doubles
+        if not has_schema and isinstance(value, int) and not isinstance(value, bool):
+            value = float(value)
+        comp.SetAttribute(key, value)
+    return bool(comp.Modify())
+
+
+@components_provider.tool(tags={"components"}, annotations={"readOnlyHint": False, "destructiveHint": False})
+@mcp_handler(scope="tool")
+def modify_components_by_names(
+    component_names: Annotated[list[str], Field(min_length=1, description="Tekla names of the components to modify, as returned by `get_components`")],
+    custom_properties: Annotated[dict[str, Any], Field(description="Attributes to set on every matched component, e.g. {'in': 125}")],
+) -> ToolResult:
+    """
+    Sets the same attributes on every component with one of the given names, on selected elements.
+
+    Use this instead of calling `modify_components` once per name when many component
+    instances must change, e.g. connections that each carry a unique name.
+
+    ## INSTRUCTIONS
+    - Select the parts that hold the components first; only their components are searched
+    - Names match case-insensitively; a connection shared by two selected parts is modified once
+    - Use Tekla attribute names (e.g. `in`, `tpl1`) as keys, NOT user-friendly descriptions
+    - Only properties in `custom_properties` are modified; all others remain unchanged
+    - All changes are committed together at the end
+    """
+    model = TeklaModel()
+    selected_objects = list(model.get_selected_objects())
+    wanted = {name.strip().lower(): name.strip() for name in component_names if name.strip()}
+
+    matches: dict[str, tuple[Any, Any]] = {}  # component GUID -> (component, a selected part that holds it)
+    for obj in selected_objects:
+        # Only Part and CustomPart support GetComponents()
+        if not isinstance(obj, (Part, CustomPart)):
+            continue
+        for comp in obj.GetComponents():
+            if comp.Name and comp.Name.lower() in wanted:
+                # A connection between two selected parts is returned by both, modify it once
+                matches.setdefault(str(comp.Identifier.GUID), (comp, obj))
+
+    found_names = {comp.Name.lower() for comp, _ in matches.values()}
+    not_found = [name for key, name in wanted.items() if key not in found_names]
+
+    # Validate the attributes once per component name: names with a config schema reject unknown keys
+    components: dict[str, BaseComponent] = {}
+    errors: list[dict[str, Any]] = []
+    for comp, _ in matches.values():
+        if comp.Name in components or any(e.get("name") == comp.Name for e in errors):
+            continue
+        try:
+            components[comp.Name] = BaseComponent(name=comp.Name, custom_properties=custom_properties)
+        except ValueError as e:
+            errors.append({"name": comp.Name, "error": str(e)})
+
+    modified: dict[str, int] = {}
+    for guid, (comp, host) in matches.items():
+        component = components.get(comp.Name)
+        if component is None:
+            continue  # its validation error is already reported
+        # Isolate per-component failures so one bad instance does not discard the rest of the batch
+        try:
+            if _apply_component_attributes(model, component, host, comp):
+                modified[comp.Name] = modified.get(comp.Name, 0) + 1
+            else:
+                errors.append({"name": comp.Name, "guid": guid, "error": "Modify() returned false"})
+        except Exception as e:
+            logger.exception("Failed to modify component '%s' (%s)", comp.Name, guid)
+            errors.append({"name": comp.Name, "guid": guid, "error": str(e)})
+
+    commit_success: bool | None = None
+    if modified:
+        commit_success = model.commit_changes()
+        if not commit_success:
+            logger.error("commit_changes() failed after modifying %s components", sum(modified.values()))
+
+    if commit_success is False or (matches and not modified):
+        status = "error"
+    elif not matches:
+        status = "warning"
+    elif errors or not_found:
+        status = "partial"
+    else:
+        status = "success"
+    logger.info("Modified components: %s, errors: %s, not found: %s", modified, len(errors), not_found)
+    result: dict[str, Any] = {
+        "status": status,
+        "selected_count": len(selected_objects),
+        "modified_count": sum(modified.values()),
+        "modified": modified,
+        "not_found": not_found,
+        "errors": errors,
+    }
+    if commit_success is not None:
+        result["commit_success"] = commit_success
+    return ToolResult(structured_content=result)

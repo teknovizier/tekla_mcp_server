@@ -100,7 +100,7 @@ tekla_mcp_server/
 │   ├── models.py                        # Data models and enums
 │   ├── utils.py                         # Shared decorators and utilities
 │   ├── providers/
-│   │   ├── components_provider.py       # put/get/modify/remove_components
+│   │   ├── components_provider.py       # put/get/modify/remove_components, modify_components_by_names
 │   │   ├── drawings_provider.py         # get_drawings, print_drawings, ...
 │   │   ├── modeling_provider.py         # place_beams/columns/panels/slabs, move, grid
 │   │   ├── operations_provider.py       # cut, orphans, clash_check, macro, ...
