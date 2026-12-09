@@ -6,14 +6,17 @@ from __future__ import annotations
 
 import math
 from collections.abc import Generator, Iterable
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import PureWindowsPath
-from typing import Any, overload
+from typing import Any, Literal, overload
+
+import numpy as np
 
 from tekla_mcp_server.config import get_config, get_tolerance
+from tekla_mcp_server.geometry import FloatArray, polyline_sample_points
 from tekla_mcp_server.init import logger
 from tekla_mcp_server.models import AssemblySnapshot, NumberingSeries, PartSnapshot, ReinforcementSnapshot, BeamType, OffsetInput, PointInput, PositionInput
-from tekla_mcp_server.utils import validate_property_type
+from tekla_mcp_server.utils import find_bolt_catalog_error, validate_property_type
 from tekla_mcp_server.tekla.interop import to_array_list
 
 from tekla_mcp_server.tekla.loader import (
@@ -46,7 +49,15 @@ ZERO_GUID = "00000000-0000-0000-0000-000000000000"
 
 
 def get_tekla_classes(material_key: str) -> set[int]:
-    """Get all tekla_classes for a material group from the config."""
+    """
+    Get all tekla_classes for a material group from the config.
+
+    Args:
+        material_key: Material group key
+
+    Returns:
+        Tekla class numbers
+    """
     material = get_config().element_types.get(material_key, {})
     return {tekla_class for type_config in material.values() for tekla_class in type_config.get("tekla_classes", [])}
 
@@ -97,6 +108,9 @@ class BoundingBox:
     def __init__(self, model_object: TeklaModelObject):
         """
         Read all six coordinates in one batched call, about 3x faster than six single reads.
+
+        Args:
+            model_object: Wrapped object to measure
 
         Raises:
             ValueError: If any coordinate is unavailable for this object.
@@ -152,11 +166,18 @@ class BoundingBox:
         Returns:
             (overlap tolerance in mm, centroid tolerance factor of the diagonal)
         """
-        return get_tolerance("default", 20.0), get_tolerance("center_tolerance_factor", default=0.1)
+        return get_tolerance("default", 20.0), get_tolerance("center_tolerance_factor", default=0.05)
 
     def overlaps(self, other: BoundingBox, tol: float | None = None) -> bool:
         """
         Check if bounding boxes overlap within tolerance.
+
+        Args:
+            other: Box to compare with
+            tol: Overlap tolerance in mm
+
+        Returns:
+            True if the boxes overlap
         """
         if tol is None:
             tol = BoundingBox.matching_tolerances()[0]
@@ -172,6 +193,14 @@ class BoundingBox:
     def matches(self, other: BoundingBox, tol: float | None = None, center_tol_factor: float | None = None) -> bool:
         """
         Match using spatial overlap + centroid distance.
+
+        Args:
+            other: Box to compare with
+            tol: Overlap tolerance in mm
+            center_tol_factor: Centroid tolerance as diagonal fraction
+
+        Returns:
+            True if the boxes match
         """
         if tol is None or center_tol_factor is None:
             default_tol, default_factor = BoundingBox.matching_tolerances()
@@ -189,27 +218,23 @@ class BoundingBox:
         return dist <= adaptive_tol
 
 
-def _ray_cast_inside(solid_self: Solid, solid_other: Solid) -> bool:
+def _point_inside(solid: Solid, x: float, y: float, z: float) -> bool:
     """
-    Odd/even ray-cast test - returns True if the center of the overlapping AABB
-    of the two solids lies inside `solid_other`.
+    Odd/even ray-cast test - returns True if the point lies inside `solid`.
 
     Casts a ray in a non-axis-aligned direction to avoid grazing hits, counts
     only forward-half-space intersections. An odd count means inside.
     Does not handle invalid solids. Callers must validate before calling.
-    """
-    cmin, cmax = solid_self.MinimumPoint, solid_self.MaximumPoint
-    emin, emax = solid_other.MinimumPoint, solid_other.MaximumPoint
-    # Optimization: skip ray cast when AABBs have no positive-width overlap.
-    # Zero-width (touching) AABBs return False immediately - the `>=` guard
-    # catches them before any ray is cast. This is correct for a tangential
-    # touch: touching objects do not contain each other.
-    if max(cmin.X, emin.X) >= min(cmax.X, emax.X) or max(cmin.Y, emin.Y) >= min(cmax.Y, emax.Y) or max(cmin.Z, emin.Z) >= min(cmax.Z, emax.Z):
-        return False
-    cx = (max(cmin.X, emin.X) + min(cmax.X, emax.X)) * 0.5
-    cy = (max(cmin.Y, emin.Y) + min(cmax.Y, emax.Y)) * 0.5
-    cz = (max(cmin.Z, emin.Z) + min(cmax.Z, emax.Z)) * 0.5
 
+    Args:
+        solid: Container solid
+        x: Point X
+        y: Point Y
+        z: Point Z
+
+    Returns:
+        True if the point is inside `solid`
+    """
     # Ray direction: irrational-ratio, non-axis-aligned values avoid accidental
     # alignment with flat faces or edges (which would cause a grazing/tangent hit
     # counted as 0 or 2 intersections instead of 1, corrupting the parity).
@@ -217,11 +242,30 @@ def _ray_cast_inside(solid_self: Solid, solid_other: Solid) -> bool:
     # structural element from any origin inside it, small enough to stay within
     # floating-point precision for the Tekla geometry kernel.
     dx, dy, dz = 1.2345e6, 0.9182e6, 0.4571e6
-    hits = solid_other.Intersect(LineSegment(Point(cx, cy, cz), Point(cx + dx, cy + dy, cz + dz)))
+    hits = solid.Intersect(LineSegment(Point(x, y, z), Point(x + dx, y + dy, z + dz)))
     if hits is None:
         return False
-    count = sum(1 for i in range(hits.Count) if (hits[i].X - cx) * dx + (hits[i].Y - cy) * dy + (hits[i].Z - cz) * dz > 0)
+    count = sum(1 for i in range(hits.Count) if (hits[i].X - x) * dx + (hits[i].Y - y) * dy + (hits[i].Z - z) * dz > 0)
     return count % 2 == 1
+
+
+def _points_inside(solid: Solid, points: FloatArray) -> FloatArray:
+    """
+    Return the points that lie inside a solid.
+
+    Points outside the solid's bounding box are dropped without a ray.
+
+    Args:
+        solid: Valid container solid
+        points: Points, shape (n, 3)
+
+    Returns:
+        Inside points, shape (m, 3)
+    """
+    mn, mx = solid.MinimumPoint, solid.MaximumPoint
+    candidates = points[np.all((points >= (mn.X, mn.Y, mn.Z)) & (points <= (mx.X, mx.Y, mx.Z)), axis=1)]
+    mask = np.array([_point_inside(solid, float(x), float(y), float(z)) for x, y, z in candidates], dtype=bool)
+    return candidates[mask] if len(candidates) else candidates
 
 
 class SolidGeometryMixin:
@@ -229,110 +273,123 @@ class SolidGeometryMixin:
 
     @property
     def model_object(self) -> ModelObject:
+        """
+        Return the wrapped model object, provided by the host class.
+
+        Raises:
+            NotImplementedError: If the host class does not override it.
+        """
         raise NotImplementedError
 
     def get_solid(self) -> Solid:
         """
         Returns the solid of the model object.
+
+        Returns:
+            The object's solid
         """
         return self.model_object.GetSolid()
 
-    def is_inside(self, other: TeklaModelObject, container_solids: dict[str, Solid] | None = None, self_solids: dict[str, Solid] | None = None) -> bool:
+    def _cached_solid(self, raw: bool, solids: dict[str, Any]) -> Solid:
         """
-        Return True if `self` object lies inside `other` using an odd/even ray-cast test.
+        Return the NORMAL or RAW solid of this object, built once per `solids` dict.
 
-        Pass the same `container_solids` dict for repeated tests against one container
-        to build its NORMAL and RAW solids only once, and the same `self_solids` dict for
-        repeated tests of this object against several containers. Both use the key
-        'normal' for the same solid, so one object's dict serves either role. The model
-        must not change meanwhile.
+        Args:
+            raw: RAW solid (without cuts) instead of NORMAL. Only parts have one
+            solids: Solid cache for this object
 
-        A ray is cast from the center of the overlapping AABB region in a non-axis-aligned
-        direction to avoid grazing hits. Only forward-half-space intersections are counted.
-        An odd count means the origin is inside the solid, an even count means outside.
-
-        When `other` is a TeklaPart and the NORMAL solid test returns False, a RAW
-        (pre-boolean-cut) solid fallback is attempted automatically. The fallback is
-        gated on a centroid pre-check: the candidate's own centroid must lie within the
-        container's RAW-solid AABB. Using RAW (not NORMAL) ensures embeds inside a
-        boolean-cut corner are not rejected when the NORMAL AABB is tighter than the
-        original material envelope. Legitimate neighbours whose centroid is entirely
-        outside the original part are still rejected.
-
-        Notes:
-        - Simple convex and moderately concave geometry (L/T shapes) is typically handled
-          correctly. Highly concave or re-entrant solids may produce false results if the
-          ray exits and re-enters through the concavity, yielding an even parity count.
-        - Near-tangent or very thin geometry may still produce false positives or negatives.
-        - Any geometry/kernel failure conservatively returns True to avoid false negatives.
+        Returns:
+            The solid, possibly None or invalid
         """
-        if container_solids is None:
-            container_solids = {}
-        if self_solids is None:
-            self_solids = {}
-        try:
-            # Get solids - prefer NORMAL (includes cuts/booleans) for both sides.
-            # Some Tekla types don't support SolidCreationTypeEnum, so fall back to GetSolid().
-            if "normal" in container_solids:
-                solid_other = container_solids["normal"]
-            elif isinstance(other, TeklaPart):
-                solid_other = container_solids["normal"] = other.get_solid(Solid.SolidCreationTypeEnum.NORMAL)
-            elif isinstance(other, SolidGeometryMixin):
-                solid_other = container_solids["normal"] = other.get_solid()
+        key = "raw" if raw else "normal"
+        if key not in solids:
+            # Some Tekla types don't support SolidCreationTypeEnum, so fall back to GetSolid()
+            if isinstance(self, TeklaPart):
+                solids[key] = self.get_solid(Solid.SolidCreationTypeEnum.RAW if raw else Solid.SolidCreationTypeEnum.NORMAL)
             else:
-                logger.warning("is_inside: unknown container type %s, defaulting to inside", type(other).__name__)
-                return True  # conservative
-            if "normal" in self_solids:
-                solid_self = self_solids["normal"]
-            elif isinstance(self, TeklaPart):
-                solid_self = self_solids["normal"] = self.get_solid(Solid.SolidCreationTypeEnum.NORMAL)
-            elif isinstance(self, SolidGeometryMixin):
-                solid_self = self_solids["normal"] = self.get_solid()
-            if not solid_other or not solid_other.IsValid():
-                logger.warning("is_inside: container solid invalid (%s), defaulting to inside", "None" if not solid_other else "!IsValid()")
-                return True  # conservative
-            if not solid_self or not solid_self.IsValid():
-                logger.warning("is_inside: self solid invalid (%s), defaulting to inside", "None" if not solid_self else "!IsValid()")
-                return True  # conservative
+                solids[key] = self.get_solid()
+        return solids[key]
 
-            # Primary test against NORMAL solid
-            if _ray_cast_inside(solid_self, solid_other):
-                return True
+    def _normal_within_raw(self, solids: dict[str, Any]) -> bool:
+        """
+        Return True if the NORMAL solid of this part lies within its RAW solid.
 
-            # NORMAL returned False - fall back to RAW solid for TeklaPart containers.
-            # Embeds in boolean-cut sleeve holes sit in the void of the NORMAL solid
-            # but are physically within the original wall material.
-            # Gate on a centroid pre-check to reject neighbouring structural elements
-            # whose bounding box grazes the container but whose centre is outside it.
-            if not isinstance(other, TeklaPart):
-                return False
+        Cuts only remove material, but a boolean add puts material outside the RAW solid
+        and a fitting can lengthen a part past it. Built once per `solids` dict.
 
-            if "raw" not in container_solids:
-                container_solids["raw"] = other.get_solid(Solid.SolidCreationTypeEnum.RAW)
-            solid_raw = container_solids["raw"]
-            if not solid_raw or not solid_raw.IsValid():
-                return True  # conservative
+        Args:
+            solids: Solid cache for this object
 
-            # Gate on RAW AABB (not NORMAL) so that embeds inside a boolean-cut
-            # corner are not rejected: the RAW solid covers the full original
-            # material volume, whereas the NORMAL AABB may be tighter after a cut
-            # removes a corner. Legitimate neighbours whose centroid lies entirely
-            # outside the original part are still rejected.
-            cmin, cmax = solid_self.MinimumPoint, solid_self.MaximumPoint
-            rmin, rmax = solid_raw.MinimumPoint, solid_raw.MaximumPoint
-            scx, scy, scz = (cmin.X + cmax.X) * 0.5, (cmin.Y + cmax.Y) * 0.5, (cmin.Z + cmax.Z) * 0.5
-            if not (rmin.X <= scx <= rmax.X and rmin.Y <= scy <= rmax.Y and rmin.Z <= scz <= rmax.Z):
-                return False  # centroid outside RAW AABB - not embedded
+        Returns:
+            True if every point of the NORMAL solid is also in the RAW solid
+        """
+        if "normal_within_raw" not in solids:
+            normal, raw = self._cached_solid(False, solids), self._cached_solid(True, solids)
+            within = bool(normal and raw and normal.IsValid() and raw.IsValid())
+            if within:
+                nmn, nmx, rmn, rmx = normal.MinimumPoint, normal.MaximumPoint, raw.MinimumPoint, raw.MaximumPoint
+                tol = 1.0
+                within = all(r0 - tol <= n0 and n1 <= r1 + tol for n0, n1, r0, r1 in ((nmn.X, nmx.X, rmn.X, rmx.X), (nmn.Y, nmx.Y, rmn.Y, rmx.Y), (nmn.Z, nmx.Z, rmn.Z, rmx.Z)))
+            if within:
+                booleans = self.model_object.GetBooleans()
+                while within and booleans.MoveNext():
+                    boolean = booleans.Current
+                    within = not (isinstance(boolean, BooleanPart) and boolean.Type == BooleanPart.BooleanTypeEnum.BOOLEAN_ADD)
+            solids["normal_within_raw"] = within
+        return solids["normal_within_raw"]
 
-            return _ray_cast_inside(solid_self, solid_raw)
+    def contains_any_point(self, points: FloatArray, raw: bool = False, solids: dict[str, Any] | None = None, on_error: bool = True) -> bool:
+        """
+        Return True if any of the points lies inside this object's solid.
+
+        Each point gets an odd/even ray-cast test, see `_point_inside`. Points outside
+        the solid's bounding box are skipped without a ray. For a NORMAL test of a part,
+        points are first tested against the RAW solid when the NORMAL solid lies within it:
+        a ray against the few RAW faces is far cheaper than against a NORMAL solid cut by
+        hundreds of embeds, and a point outside RAW cannot be inside NORMAL.
+
+        Pass the same `solids` dict for repeated tests against this object to build each
+        solid only once. The model must not change meanwhile.
+
+        An invalid solid or a geometry failure returns `on_error`. The safe answer depends on
+        the caller: True when "inside" reports a problem, False when "inside" clears one.
+
+        Args:
+            points: Points in the current work plane, shape (n, 3)
+            raw: Test against the RAW solid (without cuts) of a part. Embeds cut their own
+                holes and recesses into the concrete, so only the RAW solid still contains them
+            solids: Solid cache for this object
+            on_error: Answer when the solid cannot be tested
+
+        Returns:
+            True if a point is inside, False for no points
+        """
+        if len(points) == 0:
+            return False
+        if solids is None:
+            solids = {}
+        try:
+            solid = self._cached_solid(raw, solids)
+            if not solid or not solid.IsValid():
+                logger.warning("contains_any_point: solid invalid (%s), answering %s", "None" if not solid else "!IsValid()", on_error)
+                return on_error
+
+            if not raw and isinstance(self, TeklaPart) and self._normal_within_raw(solids):
+                points = _points_inside(self._cached_solid(True, solids), points)
+            mn, mx = solid.MinimumPoint, solid.MaximumPoint
+            inside_box = np.all((points >= (mn.X, mn.Y, mn.Z)) & (points <= (mx.X, mx.Y, mx.Z)), axis=1)
+            return any(_point_inside(solid, float(x), float(y), float(z)) for x, y, z in points[inside_box])
         except Exception:
-            logger.warning("is_inside containment test failed, defaulting to inside")
-            return True  # conservative
+            logger.warning("contains_any_point containment test failed, answering %s", on_error)
+            return on_error
 
 
 def wrap_model_object(model_object: ModelObject) -> TeklaModelObject | None:
     """
     Wraps a Tekla ModelObject in the appropriate wrapper class.
+
+    Args:
+        model_object: Tekla object to wrap
 
     Returns:
         - TeklaAssembly if the object is an Assembly
@@ -344,7 +401,7 @@ def wrap_model_object(model_object: ModelObject) -> TeklaModelObject | None:
         - TeklaReferenceModelObject if the object is a ReferenceModelObject
         - TeklaReinforcement if the object is a TeklaReinforcement
         - TeklaBooleanPart if the object is a BooleanPart
-        - TeklaModelObject if the object is a weld
+        - TeklaWeld if the object is a weld
         - None for any other object types (e.g. components, grids), which callers report as skipped
     """
     if isinstance(model_object, Assembly):
@@ -366,7 +423,7 @@ def wrap_model_object(model_object: ModelObject) -> TeklaModelObject | None:
     elif isinstance(model_object, Reinforcement):
         return TeklaReinforcement(model_object)
     elif isinstance(model_object, BaseWeld):
-        return TeklaModelObject(model_object)
+        return TeklaWeld(model_object)
     else:
         return None
 
@@ -376,6 +433,12 @@ def wrap_model_objects(model_objects: Iterable) -> Generator[TeklaModelObject, N
     Wraps each Tekla ModelObject in the appropriate wrapper class.
 
     Currently only some of the objects are supported, the other object types will be ignored.
+
+    Args:
+        model_objects: Tekla objects to wrap
+
+    Yields:
+        TeklaModelObject: The wrapper for each supported object.
     """
     for model_object in model_objects:
         wrapped = wrap_model_object(model_object)
@@ -386,6 +449,12 @@ def wrap_model_objects(model_objects: Iterable) -> Generator[TeklaModelObject, N
 def _get_top_assembly(assembly: ModelObject) -> "TeklaAssembly":
     """
     Walks up the object tree and returns the topmost Assembly wrapper.
+
+    Args:
+        assembly: Starting assembly
+
+    Returns:
+        Wrapped top-level assembly
     """
     parent = assembly.GetAssembly()
     while parent is not None:
@@ -400,6 +469,12 @@ class TeklaModelObject:
     """
 
     def __init__(self, model_object: ModelObject):
+        """
+        Wrap a Tekla model object.
+
+        Args:
+            model_object: Tekla object to wrap
+        """
         self._model_object = model_object
 
     @property
@@ -434,6 +509,9 @@ class TeklaModelObject:
     def phase(self) -> int:
         """
         Returns the phase number of the Tekla model object.
+
+        Raises:
+            AttributeError: If Tekla cannot return the phase.
         """
         is_ok, phase = self.model_object.GetPhase()
         if not is_ok:
@@ -465,20 +543,81 @@ class TeklaModelObject:
     def modify(self) -> bool:
         """
         Commits pending property changes to the model.
-        Returns True if successful.
+
+        Returns:
+            True if modified
         """
         return self.model_object.Modify()
+
+    def _write_and_modify(self, values: dict[str, Any]) -> str | None:
+        """
+        Set attributes on the object and save them, restoring them if the save fails.
+
+        A value `Modify()` rejects would otherwise stay on the in-memory object, and every
+        later `Modify()` would send it again, saving it or failing the later writes too.
+
+        Args:
+            values: Tekla attribute names and the values to write. A dotted name such as
+                'Profile.ProfileString' sets an attribute of a nested object
+
+        Returns:
+            None on success, otherwise the reason the write failed
+        """
+        previous: list[tuple[Any, str, Any]] = []
+        try:
+            for path, value in values.items():
+                *owners, attr = path.split(".")
+                target = self.model_object
+                for owner in owners:
+                    target = getattr(target, owner)
+                previous.append((target, attr, getattr(target, attr)))
+                setattr(target, attr, value)
+            if self.modify():
+                return None
+            reason = "Modify() failed"
+        except Exception as e:
+            reason = str(e)
+        for target, attr, value in reversed(previous):
+            try:
+                setattr(target, attr, value)
+            except Exception as e:
+                logger.warning("Could not restore %s on %s after a failed write: %s", attr, self.guid, str(e))
+        return reason
+
+    def _set_phase(self, phase: int) -> str | None:
+        """
+        Set the phase and save it, restoring the previous phase if the save fails.
+
+        Args:
+            phase: Phase number
+
+        Returns:
+            None on success, otherwise the reason the write failed
+        """
+        has_previous, previous = self.model_object.GetPhase()
+        if not self.model_object.SetPhase(Phase(phase)):
+            return "SetPhase returned False"
+        if self.modify():
+            return None
+        if has_previous:
+            self.model_object.SetPhase(previous)
+        return "Modify() failed"
 
     def delete(self) -> bool:
         """
         Deletes the object from the model.
-        Returns True if successful.
+
+        Returns:
+            True if deleted
         """
         return self.model_object.Delete()
 
     def get_top_level_assembly(self) -> "TeklaAssembly | None":
         """
         Gets top level assembly.
+
+        Returns:
+            Top-level assembly, or None
         """
         try:
             assembly = self._model_object.GetAssembly()
@@ -492,6 +631,12 @@ class TeklaModelObject:
         """
         Retrieves a report property for a given Tekla model object.
         Uses TemplateAttributeParser to determine the data type.
+
+        Args:
+            property_name: Report property name
+
+        Returns:
+            Property value
 
         Raises:
             KeyError: If the property is not found in Tekla's attribute definitions.
@@ -508,6 +653,13 @@ class TeklaModelObject:
         """
         Retrieves a user property for a given Tekla model object.
 
+        Args:
+            property_name: UDA name
+            property_type: Expected value type
+
+        Returns:
+            Property value
+
         Raises:
             TypeError: If the provided property type is not str, int, or float.
             AttributeError: If the property retrieval fails for the given element.
@@ -523,6 +675,13 @@ class TeklaModelObject:
         """
         Sets a user property for a given Tekla model object.
 
+        Args:
+            property_name: UDA name
+            property_value: Value to set
+
+        Returns:
+            True if set
+
         Raises:
             TypeError: If the provided property type is not str, int, or float.
         """
@@ -532,6 +691,9 @@ class TeklaModelObject:
     def get_all_user_properties(self) -> dict[str, str | int | float]:
         """
         Gets all user properties for a given Tekla model object.
+
+        Returns:
+            UDA names mapped to values
         """
         hash_table = Hashtable()
         self.model_object.GetAllUserProperties(hash_table)
@@ -540,6 +702,12 @@ class TeklaModelObject:
     def get_multiple_report_properties(self, prop_names: list[str]) -> dict[str, str | int | float | None]:
         """
         Fetches multiple report properties.
+
+        Args:
+            prop_names: Report property names
+
+        Returns:
+            Names mapped to values, None if unavailable
         """
         result: dict[str, str | int | float | None] = {}
         for prop in prop_names:
@@ -553,6 +721,12 @@ class TeklaModelObject:
         """
         Gets element properties as dict.
         Override in subclasses to add type-specific properties.
+
+        Args:
+            resolved_report_props: Resolved report property names
+
+        Returns:
+            Element properties
         """
         return {
             "guid": self.guid,
@@ -567,6 +741,12 @@ class TeklaModelObject:
 
         Expects names already resolved by `TemplateAttributeParser.resolve_attributes`,
         callers resolve once per tool call instead of once per element.
+
+        Args:
+            resolved_report_props: Resolved report property names
+
+        Returns:
+            Report property entries with name, type, unit and value
         """
         if not resolved_report_props:
             return []
@@ -597,7 +777,7 @@ class TeklaModelObject:
 
     def _set_property(self, prop_name: str, value: str) -> None:
         """
-        Helper to set a property on the model object.
+        Set a property on the model object and save it, restoring it if the save fails.
 
         Args:
             prop_name: Name of the property. Supports dotted paths up to two levels
@@ -606,15 +786,13 @@ class TeklaModelObject:
 
         Raises:
             ValueError: If the property path is too deep.
+            RuntimeError: If Tekla does not save the value.
         """
-        parts = prop_name.split(".")
-        if len(parts) == 1:
-            setattr(self.model_object, parts[0], value)
-        elif len(parts) == 2:
-            setattr(getattr(self.model_object, parts[0]), parts[1], value)
-        else:
+        if prop_name.count(".") > 1:
             raise ValueError(f"Property path too deep: '{prop_name}'")
-        self.modify()
+        reason = self._write_and_modify({prop_name: value})
+        if reason is not None:
+            raise RuntimeError(reason)
 
 
 class TeklaReferenceModelObject(TeklaModelObject):
@@ -653,6 +831,12 @@ class TeklaReferenceModelObject(TeklaModelObject):
     def get_properties(self, resolved_report_props: list[str] | None = None) -> dict[str, Any]:
         """
         Gets element properties as dict for IFC reference objects.
+
+        Args:
+            resolved_report_props: Resolved report property names
+
+        Returns:
+            Element properties
         """
         props = super().get_properties(resolved_report_props)
         props["guid"] = self.get_report_property("GUID")
@@ -743,6 +927,9 @@ class TeklaBooleanPart(TeklaModelObject):
     def get_top_level_assembly(self) -> TeklaAssembly | None:
         """
         Returns the top-level assembly of the cut part's father part.
+
+        Returns:
+            Top-level assembly, or None
         """
         father = self.father
         return father.get_top_level_assembly() if father is not None else None
@@ -789,11 +976,52 @@ class TeklaBoltGroup(TeklaModelObject):
         return self.model_object.BoltSize
 
     @property
-    def bolt_type(self) -> float:
+    def bolt_type(self) -> str:
         """
-        Returns the bolt type.
+        Returns where the bolts are fitted: 'site' or 'workshop'.
         """
-        return self.model_object.BoltType
+        return "workshop" if self.model_object.BoltType == BoltGroup.BoltTypeEnum.BOLT_TYPE_WORKSHOP else "site"
+
+    @property
+    def has_bolt(self) -> bool:
+        """
+        Returns False when the group makes only holes, with no bolt.
+        """
+        return bool(self.model_object.Bolt)
+
+    @property
+    def bolt_length(self) -> float | None:
+        """
+        Returns the bolt length in mm as calculated by Tekla, or None if unavailable.
+
+        The length is calculated from the connected parts plus the extra length,
+        so it is read only. A group with no bolt reports the hole depth.
+        """
+        try:
+            return float(self.get_report_property("LENGTH"))
+        except (AttributeError, KeyError):
+            return None
+
+    @property
+    def cut_length(self) -> float:
+        """
+        Returns the cut length in mm.
+        """
+        return self.model_object.CutLength
+
+    @property
+    def extra_length(self) -> float:
+        """
+        Returns the extra length in mm added to the calculated bolt length.
+        """
+        return self.model_object.ExtraLength
+
+    @property
+    def tolerance(self) -> float:
+        """
+        Returns the hole tolerance in mm.
+        """
+        return self.model_object.Tolerance
 
     @property
     def bolt_count(self) -> int:
@@ -809,7 +1037,15 @@ class TeklaBoltGroup(TeklaModelObject):
         """
 
         def _connected_part(part: Part | None) -> PartReference:
-            """Build a `PartReference` from a connected part, if it is one."""
+            """
+            Build a `PartReference` from a connected part, if it is one.
+
+            Args:
+                part: Connected part, or None
+
+            Returns:
+                Part reference, empty if not a part
+            """
             if not isinstance(part, Part):
                 return PartReference(guid=None, name=None, position=None)
             wrapped = wrap_model_object(part)
@@ -821,6 +1057,371 @@ class TeklaBoltGroup(TeklaModelObject):
             part_to_be_bolted=_connected_part(self.model_object.PartToBeBolted),
             part_to_bolt_to=_connected_part(self.model_object.PartToBoltTo),
         )
+
+    def get_properties(self, resolved_report_props: list[str] | None = None) -> dict[str, Any]:
+        """
+        Gets bolt group properties as dict.
+
+        The writable `bolt_*` keys match the arguments of `set_properties`, so a value
+        read here can be written back unchanged.
+
+        Args:
+            resolved_report_props: Extra report property names, already resolved
+
+        Returns:
+            dict with the base properties, the bolt properties and the connected parts
+        """
+        props = super().get_properties(resolved_report_props)
+        props.update(
+            {
+                "bolt_standard": self.bolt_standard,
+                "bolt_size": self.bolt_size,
+                "bolt_type": self.bolt_type,
+                "bolt_cut_length": self.cut_length,
+                "bolt_extra_length": self.extra_length,
+                "bolt_tolerance": self.tolerance,
+                "bolt_length": self.bolt_length,
+                "bolt_count": self.bolt_count,
+                "has_bolt": self.has_bolt,
+                "connected_parts": asdict(self.connected_parts),
+            }
+        )
+        return props
+
+    def set_properties(
+        self,
+        bolt_standard: str | None = None,
+        bolt_size: float | None = None,
+        bolt_cut_length: float | None = None,
+        bolt_extra_length: float | None = None,
+        bolt_tolerance: float | None = None,
+        bolt_type: Literal["site", "workshop"] | None = None,
+        phase: int | None = None,
+        user_properties: dict[str, Any] | None = None,
+        bolt_catalog: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """
+        Sets properties on the bolt group.
+
+        Args:
+            bolt_standard: Bolt standard (catalog identifier)
+            bolt_size: Bolt diameter in mm
+            bolt_cut_length: Length that defines how far the bolt cuts through parts, in mm
+            bolt_extra_length: Extra length added to the calculated bolt length, in mm
+            bolt_tolerance: Hole tolerance in mm
+            bolt_type: Where the bolts are fitted, 'site' or 'workshop'
+            phase: Phase number
+            user_properties: UDA names and values
+            bolt_catalog: Bolt catalog items to validate the standard and size against.
+                Validation is skipped when None or empty.
+
+        Returns:
+            Summary of changes made per property, plus a list of per-property errors
+        """
+        changes: dict[str, int] = {
+            "bolt_standard": 0,
+            "bolt_size": 0,
+            "bolt_cut_length": 0,
+            "bolt_extra_length": 0,
+            "bolt_tolerance": 0,
+            "bolt_type": 0,
+            "phase": 0,
+            "udas": 0,
+        }
+        errors: list[dict[str, str]] = []
+
+        if bolt_type is not None:
+            bolt_type_enum = {"site": BoltGroup.BoltTypeEnum.BOLT_TYPE_SITE, "workshop": BoltGroup.BoltTypeEnum.BOLT_TYPE_WORKSHOP}.get(bolt_type)
+            if bolt_type_enum is None:
+                errors.append({"property": "bolt_type", "reason": f"Must be 'site' or 'workshop', got '{bolt_type}'"})
+            else:
+                reason = self._write_and_modify({"BoltType": bolt_type_enum})
+                if reason is None:
+                    changes["bolt_type"] = 1
+                else:
+                    errors.append({"property": "bolt_type", "reason": reason})
+
+        # Standard and size form one catalog entry, so they are validated and written together
+        if bolt_standard is not None or bolt_size is not None:
+            keys = [key for key, value in (("bolt_standard", bolt_standard), ("bolt_size", bolt_size)) if value is not None]
+            standard = bolt_standard if bolt_standard is not None else self.bolt_standard
+            size = bolt_size if bolt_size is not None else self.bolt_size
+            # Tekla accepts any size on `Modify()`, so a size is checked even when no catalog is available
+            if bolt_size is not None and not (math.isfinite(bolt_size) and bolt_size > 0):
+                reason = f"Must be a finite number > 0, got {bolt_size}"
+            else:
+                reason = find_bolt_catalog_error(standard, size, bolt_catalog) if bolt_catalog else None
+            if reason is None:
+                reason = self._write_and_modify({"BoltStandard": standard, "BoltSize": float(size)})
+            if reason is None:
+                for key in keys:
+                    changes[key] = 1
+            else:
+                errors.extend({"property": key, "reason": reason} for key in keys)
+
+        for key, attr, value, minimum in (
+            ("bolt_cut_length", "CutLength", bolt_cut_length, 0.0),
+            ("bolt_extra_length", "ExtraLength", bolt_extra_length, 0.0),
+            ("bolt_tolerance", "Tolerance", bolt_tolerance, 0.0),
+        ):
+            if value is None:
+                continue
+            if not math.isfinite(value) or value < minimum:
+                errors.append({"property": key, "reason": f"Must be a finite number >= {minimum}, got {value}"})
+                continue
+            reason = self._write_and_modify({attr: float(value)})
+            if reason is None:
+                changes[key] = 1
+            else:
+                errors.append({"property": key, "reason": reason})
+
+        if phase is not None:
+            try:
+                reason = self._set_phase(phase)
+            except Exception as e:
+                reason = str(e)
+            if reason is None:
+                changes["phase"] = 1
+            else:
+                errors.append({"property": "phase", "reason": reason})
+
+        if user_properties:
+            for key, value in user_properties.items():
+                try:
+                    if self.set_user_property(key, value):
+                        changes["udas"] += 1
+                    else:
+                        errors.append({"property": f"uda:{key}", "reason": "SetUserProperty returned False"})
+                except Exception as e:
+                    errors.append({"property": f"uda:{key}", "reason": str(e)})
+
+        return {**changes, "errors": errors}
+
+
+def _weld_type_name(weld_type: Any) -> str:
+    """
+    Turn a `WeldTypeEnum` value into a readable name, e.g. 'WELD_TYPE_FILLET' into 'fillet'.
+
+    Args:
+        weld_type: `BaseWeld.WeldTypeEnum` value
+
+    Returns:
+        Lowercase type name without the 'WELD_TYPE_' prefix
+    """
+    return str(weld_type).removeprefix("WELD_TYPE_").lower()
+
+
+class TeklaWeld(TeklaModelObject):
+    """
+    A wrapper class around the Tekla Structures weld objects (`Weld` and `PolygonWeld`).
+    """
+
+    @property
+    def size_above(self) -> float:
+        """
+        Returns the weld size above the line in mm.
+        """
+        return self.model_object.SizeAbove
+
+    @property
+    def size_below(self) -> float:
+        """
+        Returns the weld size below the line in mm.
+        """
+        return self.model_object.SizeBelow
+
+    @property
+    def prefix_above(self) -> str:
+        """
+        Returns the size prefix above the line (e.g. 'a' for throat thickness), or '' if none.
+        """
+        return self.model_object.PrefixAboveLine or ""
+
+    @property
+    def prefix_below(self) -> str:
+        """
+        Returns the size prefix below the line, or '' if none.
+        """
+        return self.model_object.PrefixBelowLine or ""
+
+    @property
+    def type_above(self) -> str:
+        """
+        Returns the weld type above the line, e.g. 'fillet' or 'none'.
+        """
+        return _weld_type_name(self.model_object.TypeAbove)
+
+    @property
+    def type_below(self) -> str:
+        """
+        Returns the weld type below the line, e.g. 'fillet' or 'none'.
+        """
+        return _weld_type_name(self.model_object.TypeBelow)
+
+    @property
+    def length_above(self) -> float:
+        """
+        Returns the weld length above the line in mm as set in the weld properties, 0 for the full length.
+        """
+        return self.model_object.LengthAbove
+
+    @property
+    def length_below(self) -> float:
+        """
+        Returns the weld length below the line in mm as set in the weld properties, 0 for the full length.
+        """
+        return self.model_object.LengthBelow
+
+    @property
+    def edge_around(self) -> str:
+        """
+        Returns 'around' for a weld all around the connected part, otherwise 'edge'.
+        """
+        return "around" if self.model_object.AroundWeld else "edge"
+
+    @property
+    def workshop_site(self) -> str:
+        """
+        Returns where the weld is made: 'workshop' or 'site'.
+        """
+        return "workshop" if self.model_object.ShopWeld else "site"
+
+    def get_properties(self, resolved_report_props: list[str] | None = None) -> dict[str, Any]:
+        """
+        Gets weld properties as dict.
+
+        Args:
+            resolved_report_props: Extra report property names, already resolved
+
+        Returns:
+            dict with the base properties and the weld type, size prefix, size and length per line side,
+            plus edge/around and workshop/site
+        """
+        props = super().get_properties(resolved_report_props)
+        props.update(
+            {
+                "weld_type_above": self.type_above,
+                "weld_prefix_above": self.prefix_above,
+                "weld_size_above": self.size_above,
+                "weld_length_above": self.length_above,
+                "weld_type_below": self.type_below,
+                "weld_prefix_below": self.prefix_below,
+                "weld_size_below": self.size_below,
+                "weld_length_below": self.length_below,
+                "weld_edge_around": self.edge_around,
+                "weld_workshop_site": self.workshop_site,
+            }
+        )
+        return props
+
+    def set_properties(
+        self,
+        weld_type_above: str | None = None,
+        weld_type_below: str | None = None,
+        weld_prefix_above: str | None = None,
+        weld_prefix_below: str | None = None,
+        weld_size_above: float | None = None,
+        weld_size_below: float | None = None,
+        weld_length_above: float | None = None,
+        weld_length_below: float | None = None,
+        weld_edge_around: Literal["edge", "around"] | None = None,
+        weld_workshop_site: Literal["workshop", "site"] | None = None,
+        phase: int | None = None,
+        user_properties: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """
+        Sets properties on the weld.
+
+        Args:
+            weld_type_above: Weld type above the line, a name `get_properties` returns (e.g. 'fillet', 'none')
+            weld_type_below: Weld type below the line
+            weld_prefix_above: Size prefix above the line (e.g. 'a' for throat thickness)
+            weld_prefix_below: Size prefix below the line
+            weld_size_above: Weld size above the line in mm
+            weld_size_below: Weld size below the line in mm
+            weld_length_above: Weld length above the line in mm, 0 for the full length
+            weld_length_below: Weld length below the line in mm, 0 for the full length
+            weld_edge_around: 'around' for a weld all around the connected part, otherwise 'edge'
+            weld_workshop_site: Where the weld is made, 'workshop' or 'site'
+            phase: Phase number
+            user_properties: UDA names and values
+
+        Returns:
+            Summary of changes made per property, plus a list of per-property errors
+        """
+        changes: dict[str, int] = {
+            "weld_type_above": 0,
+            "weld_type_below": 0,
+            "weld_prefix_above": 0,
+            "weld_prefix_below": 0,
+            "weld_size_above": 0,
+            "weld_size_below": 0,
+            "weld_length_above": 0,
+            "weld_length_below": 0,
+            "weld_edge_around": 0,
+            "weld_workshop_site": 0,
+            "phase": 0,
+            "udas": 0,
+        }
+        errors: list[dict[str, str]] = []
+
+        # (property name, Tekla attribute, value to write or None when not given, error text if the value is invalid)
+        writes: list[tuple[str, str, Any, str | None]] = []
+        for key, attr, type_name in (("weld_type_above", "TypeAbove", weld_type_above), ("weld_type_below", "TypeBelow", weld_type_below)):
+            if type_name is not None:
+                # Two enum members lack the 'WELD_TYPE_' prefix, and a None check is needed because the 'none' member may be falsy
+                weld_type = getattr(BaseWeld.WeldTypeEnum, f"WELD_TYPE_{type_name.upper()}", None)
+                if weld_type is None:
+                    weld_type = getattr(BaseWeld.WeldTypeEnum, type_name.upper(), None)
+                writes.append((key, attr, weld_type, None if weld_type is not None else f"Unknown weld type '{type_name}'"))
+        for key, attr, prefix in (("weld_prefix_above", "PrefixAboveLine", weld_prefix_above), ("weld_prefix_below", "PrefixBelowLine", weld_prefix_below)):
+            if prefix is not None:
+                writes.append((key, attr, prefix, None))
+        for key, attr, number in (
+            ("weld_size_above", "SizeAbove", weld_size_above),
+            ("weld_size_below", "SizeBelow", weld_size_below),
+            ("weld_length_above", "LengthAbove", weld_length_above),
+            ("weld_length_below", "LengthBelow", weld_length_below),
+        ):
+            if number is not None:
+                reason = None if math.isfinite(number) and number >= 0 else f"Must be a finite number >= 0, got {number}"
+                writes.append((key, attr, None if reason else float(number), reason))
+        if weld_edge_around is not None:
+            reason = None if weld_edge_around in ("edge", "around") else f"Must be 'edge' or 'around', got '{weld_edge_around}'"
+            writes.append(("weld_edge_around", "AroundWeld", weld_edge_around == "around", reason))
+        if weld_workshop_site is not None:
+            reason = None if weld_workshop_site in ("workshop", "site") else f"Must be 'workshop' or 'site', got '{weld_workshop_site}'"
+            writes.append(("weld_workshop_site", "ShopWeld", weld_workshop_site == "workshop", reason))
+
+        for key, attr, value, reason in writes:
+            if reason is None:
+                reason = self._write_and_modify({attr: value})
+            if reason is None:
+                changes[key] = 1
+            else:
+                errors.append({"property": key, "reason": reason})
+
+        if phase is not None:
+            try:
+                reason = self._set_phase(phase)
+            except Exception as e:
+                reason = str(e)
+            if reason is None:
+                changes["phase"] = 1
+            else:
+                errors.append({"property": "phase", "reason": reason})
+
+        if user_properties:
+            for key, value in user_properties.items():
+                try:
+                    if self.set_user_property(key, value):
+                        changes["udas"] += 1
+                    else:
+                        errors.append({"property": f"uda:{key}", "reason": "SetUserProperty returned False"})
+                except Exception as e:
+                    errors.append({"property": f"uda:{key}", "reason": str(e)})
+
+        return {**changes, "errors": errors}
 
 
 class TeklaAssembly(TeklaModelObject):
@@ -860,9 +1461,9 @@ class TeklaAssembly(TeklaModelObject):
     @assembly_number.setter
     def assembly_number(self, value: NumberingSeries) -> None:
         """Sets the assembly numbering series."""
-        self.model_object.AssemblyNumber.Prefix = value.prefix
-        self.model_object.AssemblyNumber.StartNumber = value.start_number
-        self.modify()
+        reason = self._write_and_modify({"AssemblyNumber.Prefix": value.prefix, "AssemblyNumber.StartNumber": value.start_number})
+        if reason is not None:
+            raise RuntimeError(reason)
 
     @property
     def main_part(self) -> TeklaModelObject:
@@ -884,6 +1485,9 @@ class TeklaAssembly(TeklaModelObject):
 
         Args:
             main_part: This assembly's main part if the caller already fetched it
+
+        Returns:
+            True if an embedded detail
 
         Raises:
             ValueError: If the main part is not available.
@@ -938,6 +1542,9 @@ class TeklaAssembly(TeklaModelObject):
     def get_top_level_assembly(self) -> "TeklaAssembly":
         """
         Gets the top assembly for the given assembly.
+
+        Returns:
+            Top-level assembly
         """
         return _get_top_assembly(self._model_object)
 
@@ -947,6 +1554,9 @@ class TeklaAssembly(TeklaModelObject):
 
         Does not recurse into subassemblies - only the parts directly owned
         by this assembly are returned.
+
+        Returns:
+            Main and secondary parts
         """
         parts: list[TeklaPart] = []
         try:
@@ -1019,6 +1629,9 @@ class TeklaAssembly(TeklaModelObject):
         Args:
             include_all: If True, includes welds, reinforcements, secondaries, subassemblies.
                 If False, returns only the parts, see `get_all_parts`.
+
+        Returns:
+            Child model objects
         """
         if not include_all:
             return [part.model_object for part in self.get_all_parts()]
@@ -1058,12 +1671,21 @@ class TeklaAssembly(TeklaModelObject):
         - Main part
         - Secondaries
         - Subassemblies
+
+        Returns:
+            Assembly snapshot
         """
         return SnapshotBuilder.build_assembly_snapshot(self)
 
     def get_properties(self, resolved_report_props: list[str] | None = None) -> dict[str, Any]:
         """
         Gets element properties for Assembly.
+
+        Args:
+            resolved_report_props: Resolved report property names
+
+        Returns:
+            Element properties
         """
         props = super().get_properties(resolved_report_props)
         props["position"] = self.position
@@ -1082,7 +1704,16 @@ class TeklaAssembly(TeklaModelObject):
     ) -> dict[str, Any]:
         """
         Sets properties on the assembly.
-        Returns a summary of changes made, including a list of per-property errors.
+
+        Args:
+            name: Assembly name
+            assembly_prefix: Assembly number prefix
+            assembly_start_number: Assembly start number
+            phase: Phase number
+            user_properties: UDA names mapped to values
+
+        Returns:
+            Change counts and per-property errors
         """
         changes: dict[str, int] = {
             "name": 0,
@@ -1101,30 +1732,28 @@ class TeklaAssembly(TeklaModelObject):
                 errors.append({"property": "name", "reason": str(e)})
 
         if assembly_prefix is not None:
-            try:
-                self.model_object.AssemblyNumber.Prefix = assembly_prefix
-                self.modify()
+            reason = self._write_and_modify({"AssemblyNumber.Prefix": assembly_prefix})
+            if reason is None:
                 changes["assembly_prefix"] = 1
-            except Exception as e:
-                errors.append({"property": "assembly_prefix", "reason": str(e)})
+            else:
+                errors.append({"property": "assembly_prefix", "reason": reason})
 
         if assembly_start_number is not None:
-            try:
-                self.model_object.AssemblyNumber.StartNumber = assembly_start_number
-                self.modify()
+            reason = self._write_and_modify({"AssemblyNumber.StartNumber": assembly_start_number})
+            if reason is None:
                 changes["assembly_start_number"] = 1
-            except Exception as e:
-                errors.append({"property": "assembly_start_number", "reason": str(e)})
+            else:
+                errors.append({"property": "assembly_start_number", "reason": reason})
 
         if phase is not None:
             try:
-                if self.model_object.SetPhase(Phase(phase)):
-                    self.modify()
-                    changes["phase"] = 1
-                else:
-                    errors.append({"property": "phase", "reason": "SetPhase returned False"})
+                reason = self._set_phase(phase)
             except Exception as e:
-                errors.append({"property": "phase", "reason": str(e)})
+                reason = str(e)
+            if reason is None:
+                changes["phase"] = 1
+            else:
+                errors.append({"property": "phase", "reason": reason})
 
         if user_properties:
             for key, value in user_properties.items():
@@ -1153,6 +1782,12 @@ class TeklaPart(TeklaModelObject, SolidGeometryMixin):
         """
         Returns the solid of the part.
         Pass a SolidCreationTypeEnum for a specific solid type.
+
+        Args:
+            creation_type: Solid type, default if None
+
+        Returns:
+            The part's solid
         """
         if creation_type is None:
             return self.model_object.GetSolid()
@@ -1243,9 +1878,9 @@ class TeklaPart(TeklaModelObject, SolidGeometryMixin):
     @part_number.setter
     def part_number(self, value: NumberingSeries) -> None:
         """Sets the part numbering series."""
-        self.model_object.PartNumber.Prefix = value.prefix
-        self.model_object.PartNumber.StartNumber = value.start_number
-        self.modify()
+        reason = self._write_and_modify({"PartNumber.Prefix": value.prefix, "PartNumber.StartNumber": value.start_number})
+        if reason is not None:
+            raise RuntimeError(reason)
 
     @property
     def assembly_number(self) -> NumberingSeries:
@@ -1258,9 +1893,9 @@ class TeklaPart(TeklaModelObject, SolidGeometryMixin):
     @assembly_number.setter
     def assembly_number(self, value: NumberingSeries) -> None:
         """Sets the assembly numbering series."""
-        self.model_object.AssemblyNumber.Prefix = value.prefix
-        self.model_object.AssemblyNumber.StartNumber = value.start_number
-        self.modify()
+        reason = self._write_and_modify({"AssemblyNumber.Prefix": value.prefix, "AssemblyNumber.StartNumber": value.start_number})
+        if reason is not None:
+            raise RuntimeError(reason)
 
     @property
     def weight(self) -> tuple[float, float]:
@@ -1283,6 +1918,9 @@ class TeklaPart(TeklaModelObject, SolidGeometryMixin):
     def get_top_level_assembly(self) -> TeklaAssembly | None:
         """
         Gets the part's containing assembly and walk up to the top.
+
+        Returns:
+            Top-level assembly, or None
         """
         assembly = self._model_object.GetAssembly()
         if assembly is None:
@@ -1293,6 +1931,12 @@ class TeklaPart(TeklaModelObject, SolidGeometryMixin):
     def get_properties(self, resolved_report_props: list[str] | None = None) -> dict[str, Any]:
         """
         Gets element properties including position for Part.
+
+        Args:
+            resolved_report_props: Resolved report property names
+
+        Returns:
+            Element properties
         """
         props = super().get_properties(resolved_report_props)
         props["position"] = self.position
@@ -1312,6 +1956,12 @@ class TeklaPart(TeklaModelObject, SolidGeometryMixin):
     def has_spatial_overlap(self, other: SolidGeometryMixin) -> bool:
         """
         Checks whether the bounding boxes of this Tekla part and another SolidGeometryMixin object intersect.
+
+        Args:
+            other: Object to test against
+
+        Returns:
+            True if the boxes intersect
         """
         box_self = BoundingBox.from_solid(self.get_solid())
         box_other = BoundingBox.from_solid(other.get_solid())
@@ -1325,6 +1975,13 @@ class TeklaPart(TeklaModelObject, SolidGeometryMixin):
         as a Boolean operator and performs the cut. It then compares the volume before and after the operation to verify
         that the cut had an effect. A cut that did not reduce the volume is removed again, so a False result never leaves
         a boolean behind. Optionally deletes the cutting part from the model if the cut was successful.
+
+        Args:
+            cutting_part: Part to cut with
+            delete_cutting_part: Delete the cutter after a successful cut
+
+        Returns:
+            True if the cut reduced the volume
         """
         if self.model_object is None or cutting_part.model_object is None:
             logger.warning("Boolean cut skipped: one or both model objects are None")
@@ -1379,6 +2036,9 @@ class TeklaPart(TeklaModelObject, SolidGeometryMixin):
 
         Args:
             include_all: If True, includes welds and reinforcements.
+
+        Returns:
+            The part and its child objects
         """
         objects = [self._model_object]
 
@@ -1401,6 +2061,9 @@ class TeklaPart(TeklaModelObject, SolidGeometryMixin):
         - Cutparts (boolean operations)
         - Reinforcements (rebar groups, meshes, strands)
         - Welds
+
+        Returns:
+            Part snapshot
         """
         return SnapshotBuilder.build_part_snapshot(self)
 
@@ -1420,7 +2083,22 @@ class TeklaPart(TeklaModelObject, SolidGeometryMixin):
     ) -> dict[str, Any]:
         """
         Sets properties on the part.
-        Returns a summary of changes made, including a list of per-property errors.
+
+        Args:
+            name: Part name
+            profile: Profile string
+            material: Material grade
+            tekla_class: Tekla class number
+            finish: Finish name
+            phase: Phase number
+            part_prefix: Part number prefix
+            part_start_number: Part start number
+            assembly_prefix: Assembly number prefix
+            assembly_start_number: Assembly start number
+            user_properties: UDA names mapped to values
+
+        Returns:
+            Change counts and per-property errors
         """
         changes: dict[str, int] = {
             "name": 0,
@@ -1473,46 +2151,42 @@ class TeklaPart(TeklaModelObject, SolidGeometryMixin):
                 errors.append({"property": "finish", "reason": str(e)})
 
         if part_prefix is not None:
-            try:
-                self.model_object.PartNumber.Prefix = part_prefix
-                self.modify()
+            reason = self._write_and_modify({"PartNumber.Prefix": part_prefix})
+            if reason is None:
                 changes["part_prefix"] = 1
-            except Exception as e:
-                errors.append({"property": "part_prefix", "reason": str(e)})
+            else:
+                errors.append({"property": "part_prefix", "reason": reason})
 
         if part_start_number is not None:
-            try:
-                self.model_object.PartNumber.StartNumber = part_start_number
-                self.modify()
+            reason = self._write_and_modify({"PartNumber.StartNumber": part_start_number})
+            if reason is None:
                 changes["part_start_number"] = 1
-            except Exception as e:
-                errors.append({"property": "part_start_number", "reason": str(e)})
+            else:
+                errors.append({"property": "part_start_number", "reason": reason})
 
         if assembly_prefix is not None:
-            try:
-                self.model_object.AssemblyNumber.Prefix = assembly_prefix
-                self.modify()
+            reason = self._write_and_modify({"AssemblyNumber.Prefix": assembly_prefix})
+            if reason is None:
                 changes["assembly_prefix"] = 1
-            except Exception as e:
-                errors.append({"property": "assembly_prefix", "reason": str(e)})
+            else:
+                errors.append({"property": "assembly_prefix", "reason": reason})
 
         if assembly_start_number is not None:
-            try:
-                self.model_object.AssemblyNumber.StartNumber = assembly_start_number
-                self.modify()
+            reason = self._write_and_modify({"AssemblyNumber.StartNumber": assembly_start_number})
+            if reason is None:
                 changes["assembly_start_number"] = 1
-            except Exception as e:
-                errors.append({"property": "assembly_start_number", "reason": str(e)})
+            else:
+                errors.append({"property": "assembly_start_number", "reason": reason})
 
         if phase is not None:
             try:
-                if self.model_object.SetPhase(Phase(phase)):
-                    self.modify()
-                    changes["phase"] = 1
-                else:
-                    errors.append({"property": "phase", "reason": "SetPhase returned False"})
+                reason = self._set_phase(phase)
             except Exception as e:
-                errors.append({"property": "phase", "reason": str(e)})
+                reason = str(e)
+            if reason is None:
+                changes["phase"] = 1
+            else:
+                errors.append({"property": "phase", "reason": reason})
 
         if user_properties:
             for key, value in user_properties.items():
@@ -1527,6 +2201,15 @@ class TeklaPart(TeklaModelObject, SolidGeometryMixin):
         return {**changes, "errors": errors}
 
     def apply_position(self, position: PositionInput | None):
+        """
+        Apply position settings to the part.
+
+        Args:
+            position: Position settings, or None
+
+        Returns:
+            This part
+        """
         if not position:
             return self
 
@@ -1541,11 +2224,25 @@ class TeklaPart(TeklaModelObject, SolidGeometryMixin):
         return self
 
     def finalize_placement(self, part_number, assembly_number):
+        """
+        Apply the numbering series and insert the part.
+
+        Args:
+            part_number: Part numbering series
+            assembly_number: Assembly numbering series
+
+        Returns:
+            This part, or None if the insert failed
+        """
+        # Numbering set before the insert is saved with it. Set after, it needs a separate `Modify()`,
+        # and a failed one would leave a placed part without its numbering while reporting success
+        if assembly_number:
+            self.model_object.AssemblyNumber.Prefix = assembly_number.prefix
+            self.model_object.AssemblyNumber.StartNumber = assembly_number.start_number
+        if part_number:
+            self.model_object.PartNumber.Prefix = part_number.prefix
+            self.model_object.PartNumber.StartNumber = part_number.start_number
         if self.model_object.Insert():
-            if assembly_number:
-                self.assembly_number = assembly_number
-            if part_number:
-                self.part_number = part_number
             return self
         return None
 
@@ -1558,6 +2255,12 @@ class TeklaBeam(TeklaPart):
     """
 
     def __init__(self, beam: Beam | None = None):
+        """
+        Wrap a Tekla beam.
+
+        Args:
+            beam: Tekla beam to wrap
+        """
         super().__init__(beam)
         self._beam = beam
 
@@ -1610,7 +2313,15 @@ class TeklaBeam(TeklaPart):
         self.modify()
 
     def apply_defaults(self, beam_type: BeamType) -> "TeklaBeam":
-        """Apply default position settings based on beam type."""
+        """
+        Apply default position settings based on beam type.
+
+        Args:
+            beam_type: Beam, column or panel
+
+        Returns:
+            This beam
+        """
         if beam_type == BeamType.COLUMN:
             self.model_object.Position.Depth = Position.DepthEnum.MIDDLE
             self.model_object.Position.Rotation = Position.RotationEnum.FRONT
@@ -1640,8 +2351,8 @@ class TeklaBeam(TeklaPart):
         Create and insert a new beam.
 
         Args:
-            start: Start point
-            end: End point
+            start_point: Start point
+            end_point: End point
             profile: Profile name
             material: Material grade
             tekla_class: Tekla class number
@@ -1654,7 +2365,7 @@ class TeklaBeam(TeklaPart):
             assembly_number: NumberingSeries for assembly numbering (optional)
 
         Returns:
-            TeklaBeam: The created beam wrapper
+            TeklaBeam: The created beam wrapper, or None if the insert failed
         """
         beam = Beam()
         beam.StartPoint = Point(start_point.x, start_point.y, start_point.z)
@@ -1688,6 +2399,12 @@ class TeklaContourPlate(TeklaPart):
     """
 
     def __init__(self, slab: ContourPlate | None = None):
+        """
+        Wrap a Tekla contour plate.
+
+        Args:
+            slab: Tekla contour plate to wrap
+        """
         super().__init__(slab)
         self._slab = slab
 
@@ -1709,7 +2426,12 @@ class TeklaContourPlate(TeklaPart):
         self.modify()
 
     def apply_defaults(self) -> "TeklaContourPlate":
-        """Apply default position settings for a slab."""
+        """
+        Apply default position settings for a slab.
+
+        Returns:
+            This plate
+        """
         self.model_object.Position.Depth = Position.DepthEnum.MIDDLE
         self.model_object.Position.Rotation = Position.RotationEnum.TOP
         self.model_object.Position.Plane = Position.PlaneEnum.MIDDLE
@@ -1821,6 +2543,19 @@ class TeklaReinforcement(TeklaModelObject, SolidGeometryMixin):
         """
         self._set_property("Class", str(value))
 
+    def get_sample_points(self) -> FloatArray:
+        """
+        Return points along every leg of every bar, for containment tests.
+
+        Bar geometries follow the real bars of groups and meshes and their bends,
+        which one point on the solid's bounding box does not.
+
+        Returns:
+            Points in the current work plane, shape (n, 3), empty if Tekla returns no geometry
+        """
+        chunks = [polyline_sample_points([(p.X, p.Y, p.Z) for p in geometry.Shape.Points]) for geometry in self.model_object.GetRebarGeometries(True)]
+        return np.concatenate(chunks) if chunks else np.empty((0, 3))
+
     @property
     def father(self) -> TeklaModelObject | None:
         """
@@ -1850,6 +2585,9 @@ class TeklaReinforcement(TeklaModelObject, SolidGeometryMixin):
     def get_top_level_assembly(self) -> TeklaAssembly | None:
         """
         Returns the top-level assembly of the reinforcement's father part.
+
+        Returns:
+            Top-level assembly, or None
         """
         host = self.father
         if host is None:
@@ -1860,6 +2598,12 @@ class TeklaReinforcement(TeklaModelObject, SolidGeometryMixin):
     def get_properties(self, resolved_report_props: list[str] | None = None) -> dict[str, Any]:
         """
         Gets element properties for Reinforcement.
+
+        Args:
+            resolved_report_props: Resolved report property names
+
+        Returns:
+            Element properties
         """
         props = super().get_properties(resolved_report_props)
         props["position"] = self.position
@@ -1876,6 +2620,8 @@ class TeklaReinforcement(TeklaModelObject, SolidGeometryMixin):
     def to_snapshot(self) -> ReinforcementSnapshot:
         """
         Creates a typed snapshot of this reinforcement object.
-        Returns a ReinforcementSnapshot with report properties, UDAs, father GUID, and rebar type.
+
+        Returns:
+            Snapshot with report properties, UDAs, father GUID and rebar type
         """
         return SnapshotBuilder.build_reinforcement_snapshot(self)

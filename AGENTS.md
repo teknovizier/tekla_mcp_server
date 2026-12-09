@@ -26,7 +26,6 @@ Failures CI cannot catch (silent, delayed or Tekla-behavioral):
 - **Work plane**: to work in an object's local coordinates, save the current plane, set the local one, then restore it in a `finally` (`GetWorkPlaneHandler().GetCurrentTransformationPlane()` / `SetCurrentTransformationPlane(...)`). Leaving it changed corrupts later geometry.
 - **CI-enforced invariants** (pure-AST unit tests that fail the PR): `test_tool_annotations.py` requires every `@<provider>.tool` to pass `annotations` with a boolean `readOnlyHint` (and a boolean `destructiveHint` when not read-only), `test_docs_reference_parity.py` requires `docs/reference.md` to list exactly the tools and resources in code. Both scan only `providers/*_provider.py` (resources: only `resources_provider.py`), so a tool or resource defined elsewhere evades both checks.
 - **`readOnlyHint` is security-critical**: read-only mode (`ReadOnlyToolFilter`) only filters tool visibility - there is no runtime write-block, and CI checks the hint is present, not correct. A mutating tool mislabeled `readOnlyHint: True` will run in read-only mode. Only human review catches a wrong hint.
-- **Python floor vs CI**: `requires-python>=3.11`, but CI tests only 3.13, so CI will not catch 3.11-incompatible syntax or stdlib (e.g. PEP 695 `type` aliases). Code to the 3.11 floor.
 - **Logging uses lazy `%`-args**: in `logger.*` calls use `logger.info("x=%s", x)`, never f-strings (defers formatting, this is the one place f-strings are not used).
 
 ---
@@ -39,15 +38,15 @@ Lookup material - skim for the one fact you need, this section is not meant to b
 
 **Package management**
 - Install: `uv pip install -r requirements.txt`
-- Add: `uv pip add <package>`
-- Update: `uv pip compile requirements.txt --upgrade`
+- Add: pin the package in `requirements.txt` (or `requirements-dev.txt`), then reinstall
+- Update: change the version pin in `requirements.txt`, then reinstall
 
 **Testing**
 - All tests: `uv run pytest tests/`
 - Unit only: `uv run pytest tests/unit/`
 - Functional only: `uv run pytest tests/functional/`
-- Single test: `uv run pytest tests/unit/test_utils.py::test_log_function_call -xvs`
-- Single test class: `uv run pytest tests/unit/test_utils.py::TestLogFunctionCall -xvs`
+- Single test: `uv run pytest tests/unit/test_utils.py::TestNormalizeGuid::test_empty_stays_empty -xvs`
+- Single test class: `uv run pytest tests/unit/test_utils.py::TestNormalizeGuid -xvs`
 - Verbose: `uv run pytest -xvs tests/`
 
 > ⚠️ Functional tests modify Tekla models - run only in test environments.
@@ -63,7 +62,7 @@ Or combined: `uv run ruff check . && uv run ruff format . && uv run mypy .`
 
 **Run / build**
 - Run server: `uv run python src/tekla_mcp_server/mcp_server.py`
-- Build binary: `uv run pyinstaller src/tekla_mcp_server/mcp_server.py`
+- Build binary: `uv pip install pyinstaller` (not in the dev requirements), then `uv run pyinstaller src/tekla_mcp_server/mcp_server.py`
 
 ### MCP Resources (Read-Only Data)
 
@@ -80,6 +79,7 @@ Resources provide discovery/metadata, not actions:
 | `tekla://reference_models` | List reference models |
 | `tekla://filters/selection` | List available selection filters |
 | `tekla://filters/view` | List available view filters |
+| `tekla://filters/fields` | Fields, categories and object types for filter trees |
 | `tekla://connection_status` | Connection status |
 | `tekla://catalog/materials` | All available material names from the Tekla material catalog |
 | `tekla://catalog/rebars` | All available rebar grades and sizes from the Tekla rebar catalog |
@@ -93,8 +93,11 @@ Resources provide discovery/metadata, not actions:
 tekla_mcp_server/
 ├── src/tekla_mcp_server/
 │   ├── config.py                        # Configuration management
+│   ├── drawing_export.py                # Export and print settings XML patching
 │   ├── dxf_operations.py                # DXF entity resolution and drawing collision checks
 │   ├── embeddings.py                    # Semantic attribute resolution
+│   ├── filter_fields.py                 # Filter tree field catalog
+│   ├── geometry.py                      # Pure 2D and 3D geometry (BBox, Segment, OrientedBox)
 │   ├── init.py                          # Logger and DLL loading
 │   ├── mcp_server.py                    # Main server entrypoint
 │   ├── models.py                        # Data models and enums
@@ -103,10 +106,10 @@ tekla_mcp_server/
 │   │   ├── components_provider.py       # put/get/modify/remove_components, modify_components_by_names
 │   │   ├── drawings_provider.py         # get_drawings, print_drawings, ...
 │   │   ├── modeling_provider.py         # place_beams/columns/panels/slabs, move, grid
-│   │   ├── operations_provider.py       # cut, orphans, clash_check, macro, ...
+│   │   ├── operations_provider.py       # cut, orphans, clash_check, find_nearby_elements, macro, ...
 │   │   ├── properties_provider.py       # get/set_elements_properties, compare, copy_properties_from_ifc, ...
 │   │   ├── resources_provider.py        # All MCP resources (tekla://, project://)
-│   │   ├── selection_provider.py        # select_elements_by_filter/guid/name
+│   │   ├── selection_provider.py        # select_elements_by_filter/guid/name, create_filter
 │   │   └── view_provider.py             # color, zoom, hide, labels, filters
 │   └── tekla/
 │       ├── loader.py                    # Single source for all Tekla.* DLL imports
@@ -124,7 +127,9 @@ tekla_mcp_server/
 │           ├── model.py                 # TeklaModel singleton
 │           ├── model_object.py          # TeklaModelObject, TeklaPart, TeklaAssembly, ...
 │           └── view.py                  # TeklaDrawingView
-├── config/
+├── config/                              # Each *.json has a tracked *.sample.json template
+│   ├── attributes/                      # Base export/print/collision settings installed into the model
+│   ├── macros/modeling/                 # Bundled macros installed into XS_MACRO_DIRECTORY
 │   ├── base_components.json             # Component definitions + handler config
 │   ├── element_types.json               # Element type -> Tekla class mapping
 │   ├── report_properties.json           # Report property definitions
@@ -132,7 +137,7 @@ tekla_mcp_server/
 │   ├── settings.json                    # Server settings
 │   └── context/                         # project://context markdown files
 ├── tests/
-│   ├── unit/                            # Pure Python tests - no Tekla API
+│   ├── unit/                            # Pure and mock-based tests - never the live Tekla API
 │   └── functional/                      # Live model tests - use MCP_TEST_ prefix
 ├── docs/
 │   └── reference.md                     # Tool and resource reference (keep up to date)
@@ -151,6 +156,7 @@ tekla_mcp_server/
 | Python -> .NET conversion helper | `tekla/interop.py` (must import only `tekla/loader.py`, so wrappers can use it without an import cycle) |
 | Pure-Python feature logic with no Tekla import (DLL-free, fully unit-testable in CI) | top-level module in `src/tekla_mcp_server/`, not `tekla/` |
 | Configuration | `config/*.json` |
+| Pure geometry (2D boxes and segments, 3D boxes) | `geometry.py` |
 | General utility | `utils.py` |
 | Documentation | `docs/*.md` |
 | Unit test | `tests/unit/test_*.py` |
@@ -238,6 +244,8 @@ All functions must use **Google-style** docstrings with:
 - `Raises:` section for exceptions (where applicable)
 
 **Exception: MCP tools in `providers/`:** docstrings of `@<provider>.tool` functions must NOT have `Args:`, `Returns:` or `Raises:` sections. The docstring becomes the tool description sent to MCP clients, and parameters are already described via `Annotated[..., Field(description=...)]`. Keep only the summary line and, if needed, a short prose description.
+
+**Exception: trivial accessors:** a getter or `@property` whose body only returns an attribute (e.g. `return self._number`) needs no docstring.
 
 For a multi-line docstring, the opening `"""` goes on its own line - never put the first line of text on the same line as the opening quotes.
 
@@ -429,7 +437,7 @@ def _helper_function(param: str) -> dict[str, Any]:
 ### MCP Server Architecture
 - **Providers** (`providers/`) - MCP tool definitions with inline implementations
 - Use `LocalProvider` for organizing tools into modules
-- Tool functions accept model inputs and return dict[str, Any]
+- Tool functions accept model inputs and return `ToolResult(structured_content=...)`
 - Use `to_filter_option()` helper from `tekla/filter_builder.py` to convert dicts to Pydantic models
 
 ### When to Use Resources vs Tools

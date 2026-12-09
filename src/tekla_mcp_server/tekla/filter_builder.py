@@ -1,25 +1,45 @@
 """
 Helpers for constructing Tekla `BinaryFilterExpressionCollection` objects.
+
+`build_filter_expression` turns a filter tree (`FilterGroup` / `FilterCondition`)
+into one expression, so every tool that filters by criteria builds it the same way.
+It takes Tekla attribute names as they are, resolving names is the caller's job.
 """
 
 import math
+from datetime import datetime
 from typing import Any
 
+from tekla_mcp_server.filter_fields import CATEGORIES, CUSTOM_MEMBERS, FIELDS, OBJECT_TYPES
+from tekla_mcp_server.init import logger
 from tekla_mcp_server.models import (
+    FilterCondition,
+    FilterGroup,
+    FilterNode,
     NumericFilterOption,
     NumericMatchType,
     StringFilterOption,
     StringMatchType,
+    simplify_filter_tree,
+    specialize_filter_tree,
 )
+from tekla_mcp_server.tekla import loader
+from tekla_mcp_server.tekla.interop import to_number_list
 from tekla_mcp_server.tekla.loader import (
     BinaryFilterExpression,
     BinaryFilterExpressionCollection,
     BinaryFilterExpressionItem,
     BinaryFilterOperatorType,
+    BooleanConstantFilterExpression,
+    BooleanOperatorType,
+    DateTimeConstantFilterExpression,
+    DateTimeOperatorType,
     NumericConstantFilterExpression,
     NumericOperatorType,
+    ObjectFilterExpressions,
     StringConstantFilterExpression,
     StringOperatorType,
+    SystemDateTime,
 )
 
 
@@ -104,7 +124,7 @@ def add_filter(
         filter_collection: Collection to append to (mutated in place).
         filter_expression: Left-hand-side expression (e.g. `PartFilterExpressions.Name()`).
         value: Value to compare against.
-        match_type: Comparison operator; defaults to equality.
+        match_type: Comparison operator. Defaults to equality.
         operator: Boolean operator joining this item with previous entries.
 
     Raises:
@@ -146,35 +166,232 @@ def add_filter(
     filter_collection.Add(BinaryFilterExpressionItem(expr, operator))
 
 
-def build_filter_group(expression: Any, filter_option: StringFilterOption | NumericFilterOption, is_numeric: bool = False) -> BinaryFilterExpressionCollection | None:
-    """
-    Build a sub-collection from a filter option's conditions.
+# Tekla rejects deeper filters with TOO_MANY_NESTED_COLLECTIONS. The outermost collection counts as one level
+MAX_NESTING_DEPTH = 3
 
-    Conditions are joined by `BOOLEAN_OR` when `filter_option.logic == "OR"`,
-    otherwise by `BOOLEAN_AND`.
+BOOLEAN_OPERATORS = {"Is Equal": BooleanOperatorType.IS_EQUAL, "Is Not Equal": BooleanOperatorType.IS_NOT_EQUAL}
+
+DATE_OPERATORS = {
+    "Is Equal": DateTimeOperatorType.IS_EQUAL,
+    "Is Not Equal": DateTimeOperatorType.IS_NOT_EQUAL,
+    "Earlier Than": DateTimeOperatorType.EARLIER_THAN,
+    "Earlier Or Equal": DateTimeOperatorType.EARLIER_OR_EQUAL,
+    "Later Than": DateTimeOperatorType.LATER_THAN,
+    # Tekla's own spelling of the member
+    "Later Or Equal": DateTimeOperatorType.LATER_OR_EQUEL,
+}
+
+
+def _left_expression(condition: FilterCondition) -> Any:
+    """
+    Create the Tekla expression for the field or attribute of a condition.
 
     Args:
-        expression: Left-hand-side expression shared by every condition.
-        filter_option: Pydantic option carrying conditions and join logic.
-        is_numeric: If True, parse `match_type` as `NumericMatchType`; else `StringMatchType`.
+        condition: Validated condition
 
     Returns:
-        The populated collection, or `None` if no conditions were added.
-    """
-    sub = BinaryFilterExpressionCollection()
-    conditions = filter_option.conditions
-    logic = filter_option.logic
-    if not isinstance(conditions, list):
-        conditions = [conditions]
-    if not conditions:
-        return None
-    operator = BinaryFilterOperatorType.BOOLEAN_OR if logic == "OR" else BinaryFilterOperatorType.BOOLEAN_AND
-    for cond in conditions:
-        value = cond.value
-        match_type_str = cond.match_type
-        match_type = NumericMatchType(match_type_str) if is_numeric else StringMatchType(match_type_str)
-        add_filter(sub, expression, value, match_type, operator=operator)
+        The left-hand side expression
 
-    if sub.Count == 0:
-        return None
-    return sub
+    Raises:
+        ValueError: If the field must be expanded by the caller first
+    """
+    if condition.field is not None:
+        spec = FIELDS[condition.field]
+        if spec.expanded:
+            raise ValueError(f"'{condition.field}' must be expanded into other conditions before building")
+        factory = getattr(getattr(loader, spec.expression_class), spec.member)
+        return factory(spec.argument) if spec.argument else factory()
+    category_class = getattr(loader, CATEGORIES[condition.category])
+    return getattr(category_class, CUSTOM_MEMBERS[condition.kind])(condition.attribute)
+
+
+def _object_type_condition(object_types: list[str]) -> Any:
+    """
+    Create one condition matching any of the given object types.
+
+    Args:
+        object_types: Keys of `OBJECT_TYPES`
+
+    Returns:
+        `BinaryFilterExpression` comparing the object type with one value or a list
+    """
+    codes = [OBJECT_TYPES[t] for t in object_types]
+    constant = NumericConstantFilterExpression(codes[0]) if len(codes) == 1 else NumericConstantFilterExpression(to_number_list(codes))
+    return BinaryFilterExpression(ObjectFilterExpressions.Type(), NumericOperatorType.IS_EQUAL, constant)
+
+
+def _quoted(value: str) -> str:
+    """
+    Quote a text value that contains whitespace.
+
+    Tekla splits an unquoted value at spaces into alternatives, so 'LIGHTWEIGHT BLOCK' would
+    match 'LIGHTWEIGHT' or 'BLOCK'. Quotes keep the words together.
+
+    Args:
+        value: Text value
+
+    Returns:
+        The value, in double quotes when it contains whitespace and is not quoted yet
+    """
+    if any(c.isspace() for c in value) and not (len(value) >= 2 and value[0] == value[-1] == '"'):
+        return f'"{value}"'
+    return value
+
+
+def _condition_expression(condition: FilterCondition) -> Any:
+    """
+    Create the binary expression for one condition.
+
+    Args:
+        condition: Validated condition
+
+    Returns:
+        `BinaryFilterExpression` comparing the field or attribute with the value or value list
+    """
+    left = _left_expression(condition)
+    values = condition.values
+    if condition.field is not None and FIELDS[condition.field].values:
+        values = [FIELDS[condition.field].values[str(v)] for v in values]
+
+    kind = condition.kind
+    if kind == "boolean":
+        return BinaryFilterExpression(left, BOOLEAN_OPERATORS[condition.op], BooleanConstantFilterExpression(bool(values[0])))
+    if kind == "date":
+        moment = datetime.fromisoformat(str(values[0]))
+        constant = DateTimeConstantFilterExpression(SystemDateTime(moment.year, moment.month, moment.day, moment.hour, moment.minute, moment.second))
+        return BinaryFilterExpression(left, DATE_OPERATORS[condition.op], constant)
+    # The model has already converted the values to the field kind. A list becomes one value list row
+    if kind == "numeric" and all(isinstance(v, (int, float)) for v in values):
+        constant = NumericConstantFilterExpression(values[0]) if len(values) == 1 else NumericConstantFilterExpression(to_number_list(values))
+        return BinaryFilterExpression(left, NUMERIC_MATCH_TYPE_MAPPING[NumericMatchType(condition.op)], constant)
+    # Tekla reads a text value as space separated alternatives, so a list is written the way its own
+    # filter files store one: quoted items joined by spaces. The API's list constructor loses the quotes
+    constant = StringConstantFilterExpression(" ".join(_quoted(str(v)) for v in values))
+    return BinaryFilterExpression(left, STRING_MATCH_TYPE_MAPPING[StringMatchType(condition.op)], constant)
+
+
+def _alternatives(node: FilterNode) -> list[list[Any]]:
+    """
+    Split a tree into OR-joined alternatives, each a list of AND-joined items.
+
+    Tekla binds AND tighter than OR, so 'a && b || c' means '(a && b) || c'. Writing an 'any'
+    group as chains of its items saves the brackets of every 'all' group inside it. Items that
+    are 'any' groups themselves keep their brackets.
+
+    Args:
+        node: Simplified filter group or condition
+
+    Returns:
+        The alternatives, at least one
+    """
+    items = node.items if isinstance(node, FilterGroup) and node.is_any else [node]
+    return [list(item.items) if isinstance(item, FilterGroup) and not item.is_any else [item] for item in items]
+
+
+def _add_chains(collection: BinaryFilterExpressionCollection, chains: list[list[Any]]) -> int:
+    """
+    Append OR-joined chains of AND-joined items to a collection without extra brackets.
+
+    Args:
+        collection: Collection to append to (mutated in place)
+        chains: Alternatives, each a list of conditions, groups or ready Tekla expressions
+
+    Returns:
+        Levels of brackets the items add below `collection`, 0 when every item is a condition
+    """
+    and_, or_ = BinaryFilterOperatorType.BOOLEAN_AND, BinaryFilterOperatorType.BOOLEAN_OR
+    depth = 0
+    for chain_index, chain in enumerate(chains):
+        for item_index, item in enumerate(chain):
+            # The operator joins an item with the next one, so a chain's last item carries the OR
+            last_in_chain = item_index == len(chain) - 1
+            operator = or_ if last_in_chain and chain_index < len(chains) - 1 else and_
+            if isinstance(item, FilterGroup):
+                group, group_depth = _build_group(item)
+                collection.Add(BinaryFilterExpressionItem(group, operator))
+                depth = max(depth, group_depth)
+            elif isinstance(item, FilterCondition):
+                collection.Add(BinaryFilterExpressionItem(_condition_expression(item), operator))
+            else:
+                collection.Add(BinaryFilterExpressionItem(item, operator))
+    return depth
+
+
+def _build_group(group: FilterGroup) -> tuple[BinaryFilterExpressionCollection, int]:
+    """
+    Build a bracketed collection for a group.
+
+    Args:
+        group: Simplified group
+
+    Returns:
+        Tuple of the collection and its nesting depth with the collection itself counted as 1
+    """
+    collection = BinaryFilterExpressionCollection()
+    return collection, 1 + _add_chains(collection, _alternatives(group))
+
+
+def build_filter_expression(tree: FilterNode, object_types: list[str]) -> BinaryFilterExpressionCollection:
+    """
+    Build a Tekla filter expression from a filter tree.
+
+    The result matches objects of any of `object_types` that satisfy the tree. A condition on a
+    category tied to one object type (e.g. 'part' or 'bolt') is ignored for the other types, and
+    `object.type` conditions are decided per type. Every type must keep at least one condition or
+    be decided by an `object.type` condition, so a type is never matched whole by accident. Types
+    whose reduced trees are equal share one branch. Tekla allows at most `MAX_NESTING_DEPTH` levels
+    of brackets, so the expression relies on AND binding tighter than OR instead of brackets wherever it can.
+
+    Args:
+        tree: Validated filter group or single condition
+        object_types: Keys of `OBJECT_TYPES`, at least one
+
+    Returns:
+        The built expression
+
+    Raises:
+        ValueError: If `object_types` is empty or unknown, no condition applies to one of the types, no type can match,
+            or the tree nests deeper than Tekla allows
+    """
+    if not object_types:
+        raise ValueError(f"At least one object type is required. Choose from: {sorted(OBJECT_TYPES)}")
+    unknown = [t for t in object_types if t not in OBJECT_TYPES]
+    if unknown:
+        raise ValueError(f"Unknown object types {unknown}. Choose from: {sorted(OBJECT_TYPES)}")
+
+    # Group the types by what the tree means for them
+    branches: dict[str, tuple[list[str], FilterNode | None]] = {}
+    unconstrained: list[str] = []
+    simplified = simplify_filter_tree(tree)
+    for object_type in dict.fromkeys(object_types):
+        reduced = specialize_filter_tree(simplified, object_type)
+        if reduced is False:
+            continue
+        if reduced is None:
+            unconstrained.append(object_type)
+            continue
+        node = None if reduced is True else reduced
+        key = "" if node is None else node.model_dump_json()
+        branches.setdefault(key, ([], node))[0].append(object_type)
+    # A type no condition applies to would be matched whole, e.g. every assembly for a 'part.profile' filter
+    if unconstrained:
+        raise ValueError(
+            f"No condition of this filter applies to the object types {unconstrained}, so it would match all of them. "
+            "Remove these types or add a condition that applies to them, e.g. on 'assembly' or 'object' fields."
+        )
+    if not branches:
+        raise ValueError(f"No object of the types {object_types} can match this filter. Check its `object.type` conditions")
+
+    # Every alternative of every branch starts with its object type condition, so the whole filter
+    # is one OR chain of AND chains and needs brackets only for 'any' groups inside an 'all'
+    chains = [[_object_type_condition(types), *alternative] for types, node in branches.values() for alternative in (_alternatives(node) if node is not None else [[]])]
+    expression = BinaryFilterExpressionCollection()
+    depth = 1 + _add_chains(expression, chains)
+
+    if depth > MAX_NESTING_DEPTH:
+        raise ValueError(
+            f"The filter nests {depth} levels of brackets, but Tekla allows at most {MAX_NESTING_DEPTH}. "
+            "Flatten it, e.g. by using list values, moving conditions out of nested groups, or selecting fewer object types at once."
+        )
+    logger.debug("Built filter for object types %s in %d branches with depth %d", object_types, len(branches), depth)
+    return expression

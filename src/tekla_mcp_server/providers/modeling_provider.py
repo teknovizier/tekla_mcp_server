@@ -4,6 +4,7 @@ Modeling tools provider for Tekla MCP server.
 Provides tools for placing beams, columns, panels and managing elements.
 """
 
+import math
 from typing import Annotated, Any, Callable, TypeVar
 from pydantic import Field
 
@@ -24,29 +25,53 @@ from tekla_mcp_server.models import (
     NumberingSeries,
 )
 from tekla_mcp_server.utils import format_coordinate_string, mcp_handler
-from tekla_mcp_server.tekla.wrappers.model_object import TeklaModelObject, TeklaAssembly, TeklaPart, TeklaBeam, TeklaContourPlate, wrap_model_objects
+from tekla_mcp_server.tekla.wrappers.model_object import (
+    TeklaModelObject,
+    TeklaAssembly,
+    TeklaBoltGroup,
+    TeklaBooleanPart,
+    TeklaPart,
+    TeklaBeam,
+    TeklaContourPlate,
+    TeklaReinforcement,
+    TeklaWeld,
+    wrap_model_objects,
+)
 from tekla_mcp_server.tekla.wrappers.model import TeklaModel
-from tekla_mcp_server.tekla.loader import Grid, Connection, Operation, Phase, Point, Seam, Vector
+from tekla_mcp_server.tekla.loader import Grid, Connection, Operation, Phase, Point, Seam, Vector, ViewHandler
+from tekla_mcp_server.tekla.utils import get_active_views
 
 
 modeling_provider = LocalProvider()
 
 T = TypeVar("T", BeamInput, ColumnInput, PanelInput)
 
+# A grid coordinate in mm. NaN or infinity cannot be written into the grid string
+GridCoordinate = Annotated[float, Field(allow_inf_nan=False)]
 
-def _collect_parts(obj: TeklaModelObject) -> list[TeklaPart]:
-    """Return the child Part objects to move/copy for *obj*.
+
+def _collect_parts(obj: TeklaModelObject) -> list[TeklaModelObject]:
+    """
+    Return the child Part objects to move/copy for *obj*.
 
     For an assembly this is the main part, secondaries, single-part-component parts
     and real sub-assembly parts. Parts created by a Seam or Connection - components
     that span two or more parts - are skipped: such a component is associative to all
     its host parts and moves its created parts (e.g. pipes) along when those parts
     move, so displacing them explicitly as well would put them in the wrong place.
+
+    Any other object, such as a part, rebar or bolt group, is returned as it is.
+
+    Args:
+        obj: Part, assembly or other model object
+
+    Returns:
+        Objects to move or copy
     """
     if not isinstance(obj, TeklaAssembly):
         return [obj]
 
-    parts: list[TeklaPart] = []
+    parts: list[TeklaModelObject] = []
     for part in obj.get_all_parts():
         # Skip Seam/Connection parts - the component moves them with its host parts.
         if not isinstance(part.model_object.GetFatherComponent(), (Seam, Connection)):
@@ -54,10 +79,87 @@ def _collect_parts(obj: TeklaModelObject) -> list[TeklaPart]:
     return parts
 
 
+def _carrier_ids(obj: TeklaModelObject) -> set[int]:
+    """
+    Return the IDs of the parts that carry *obj* along when one of them is moved or copied.
+
+    A rebar or cut follows its father part and a weld its secondary part.
+    A bolt group follows only when it bolts a single part. A bolt group joining several
+    parts stays in place when they are moved one by one, so it has no carrier.
+
+    Args:
+        obj: Selected model object
+
+    Returns:
+        Part IDs, empty for parts, assemblies and objects that no part carries
+    """
+    raw = obj.model_object
+    if isinstance(obj, (TeklaReinforcement, TeklaBooleanPart)):
+        carriers = [raw.Father]
+    elif isinstance(obj, TeklaWeld):
+        carriers = [raw.SecondaryObject]
+    elif isinstance(obj, TeklaBoltGroup):
+        bolted = _bolted_ids(raw)
+        return bolted if len(bolted) == 1 else set()
+    else:
+        return set()
+    return {c.Identifier.ID for c in carriers if c is not None}
+
+
+def _bolted_ids(bolt: Any) -> set[int]:
+    """
+    Return the IDs of all parts a bolt group bolts.
+
+    Args:
+        bolt: Tekla `BoltGroup`
+
+    Returns:
+        Part IDs
+    """
+    return {p.Identifier.ID for p in (bolt.PartToBoltTo, bolt.PartToBeBolted, *bolt.OtherPartsToBolt) if p is not None}
+
+
+def _joint_bolts(parts: list[TeklaModelObject], moved_ids: set[int], handled_ids: set[int]) -> list[Any]:
+    """
+    Return the bolt groups joining several moved parts that were not moved yet.
+
+    Moving the parts one by one leaves a bolt group that joins them in place, unlike a copy,
+    which brings it along. Such a bolt group must therefore be moved itself.
+
+    Args:
+        parts: Objects that were moved
+        moved_ids: IDs of the parts that were moved
+        handled_ids: IDs of the objects already moved or carried, extended with the returned bolt groups
+
+    Returns:
+        Tekla `BoltGroup` objects to move
+    """
+    bolts: list[Any] = []
+    for part in parts:
+        if not isinstance(part, TeklaPart) or part.id not in moved_ids:
+            continue
+        enumerator = part.model_object.GetBolts()
+        while enumerator.MoveNext():
+            bolt = enumerator.Current
+            bolted = _bolted_ids(bolt)
+            if bolt.Identifier.ID not in handled_ids and len(bolted) > 1 and bolted <= moved_ids:
+                handled_ids.add(bolt.Identifier.ID)
+                bolts.append(bolt)
+    return bolts
+
+
 def _resolve_numbering_and_name(
     input_object: BeamInput | ColumnInput | PanelInput | SlabInput,
 ) -> tuple[NumberingSeries | None, NumberingSeries | None, str | None]:
-    """Resolve part/assembly numbering and name from input or defaults."""
+    """
+    Resolve part/assembly numbering and name from input or defaults.
+
+    Args:
+        input_object: Element input
+
+    Returns:
+        Tuple of (part number, assembly number, name)
+    """
     part_number: NumberingSeries | None = getattr(input_object, "part_number", None)
     assembly_number: NumberingSeries | None = getattr(input_object, "assembly_number", None)
     name: str | None = getattr(input_object, "name", None)
@@ -81,7 +183,17 @@ def _place_beam_element(
     input_to_points: Callable[[T], tuple[PointInput, PointInput]],
     beam_type: BeamType,
 ) -> tuple[bool, PlacementResult]:
-    """Place a single beam-type element and return success flag and result."""
+    """
+    Place a single beam-type element and return success flag and result.
+
+    Args:
+        input_object: Element input
+        input_to_points: Maps input to start and end points
+        beam_type: Tekla beam type
+
+    Returns:
+        Tuple of (success, placement result)
+    """
     start, end = input_to_points(input_object)
     part_number, assembly_number, name = _resolve_numbering_and_name(input_object)
 
@@ -104,18 +216,47 @@ def _place_beam_element(
     return False, PlacementResult(success=False, message="Insert() returned false")
 
 
-def _commit_or_fail(
-    results: list[PlacementResult],
-    succeeded: int,
-    commit_success: bool,
-    action_description: str,
-) -> tuple[list[PlacementResult], int, bool]:
-    """Replace all results with failure records when commit fails, return (results, succeeded, commit_success)."""
-    if not commit_success:
-        logger.error("commit_changes() failed after %s", action_description)
-        results = [PlacementResult(success=False, message="Commit failed: changes not persisted") for _ in results]
-        succeeded = 0
-    return results, succeeded, commit_success
+def _redraw_active_views() -> bool:
+    """
+    Redraw the active model views.
+
+    Changes made without a successful commit are in the model but stay hidden until a view is redrawn.
+
+    Returns:
+        True if at least one view was redrawn
+    """
+    redrawn = 0
+    try:
+        for view in get_active_views():
+            if ViewHandler.RedrawView(view):
+                redrawn += 1
+    except Exception:
+        logger.exception("Redrawing the active views failed")
+    return redrawn > 0
+
+
+def _commit_failure_note(commit_success: bool, action_description: str) -> str:
+    """
+    Show the changes after a failed commit and describe it for the result message.
+
+    Inserted, moved, copied and deleted objects are already changed in the model when the commit
+    runs, and a failed commit does not undo them. It only leaves the views showing the old state.
+    So the views are redrawn and the per-element results stay as they are. Claiming the changes
+    failed would invite a retry that duplicates them.
+
+    Args:
+        commit_success: Commit outcome
+        action_description: Action text for the log
+
+    Returns:
+        Text to append to the message, empty when the commit succeeded
+    """
+    if commit_success:
+        return ""
+    logger.error("commit_changes() failed after %s", action_description)
+    if _redraw_active_views():
+        return ", but commit_changes() failed. The changes are in the model and the view was redrawn to show them, so check them before retrying"
+    return ", but commit_changes() failed. The changes are in the model but are not shown until the view is redrawn, so check the model before retrying"
 
 
 def _to_tool_result(
@@ -123,16 +264,29 @@ def _to_tool_result(
     total: int,
     succeeded: int,
     item_type: str,
+    commit_success: bool,
 ) -> ToolResult:
-    """Convert batch placement results to ToolResult."""
+    """
+    Convert batch placement results to ToolResult.
+
+    Args:
+        results: Placement results
+        total: Total element count
+        succeeded: Success count
+        item_type: Element type for the message
+        commit_success: Commit outcome
+
+    Returns:
+        Batch placement tool result
+    """
     return ToolResult(
         structured_content=BatchPlacementResult(
-            success=succeeded == total and total > 0,
+            success=commit_success and succeeded == total and total > 0,
             total=total,
             succeeded=succeeded,
             failed=total - succeeded,
             results=results,
-            message=f"Placed {succeeded} of {total} {item_type}",
+            message=f"Placed {succeeded} of {total} {item_type}{_commit_failure_note(commit_success, f'placing {succeeded} {item_type}')}",
         ).model_dump(mode="json", exclude_none=True)
     )
 
@@ -154,8 +308,8 @@ def place_beams(beams: Annotated[list[BeamInput], Field(description="List of bea
     ```json
     {
       "beams": [
-        {"start": {"x": 0, "y": 0, "z": 0}, "end": {"x": 5000, "y": 0, "z": 0}, "profile": "300*600", "material": "C30/37", "tekla_class": 11},
-        {"start": {"x": 5000, "y": 0, "z": 0}, "end": {"x": 10000, "y": 0, "z": 0}, "profile": "300*600", "material": "C30/37", "tekla_class": 11}
+        {"start_point": {"x": 0, "y": 0, "z": 0}, "end_point": {"x": 5000, "y": 0, "z": 0}, "profile": "300*600", "material": "C30/37", "tekla_class": 11},
+        {"start_point": {"x": 5000, "y": 0, "z": 0}, "end_point": {"x": 10000, "y": 0, "z": 0}, "profile": "300*600", "material": "C30/37", "tekla_class": 11}
       ]
     }
     ```
@@ -183,9 +337,9 @@ def place_beams(beams: Annotated[list[BeamInput], Field(description="List of bea
             logger.exception("Failed to insert element: %s", str(e))
             results.append(PlacementResult(success=False, message=str(e)))
 
-    results, succeeded, _ = _commit_or_fail(results, succeeded, model.commit_changes(), f"placing {succeeded} beams")
+    commit_success = model.commit_changes()
     logger.info("Placed %d of %d beams", succeeded, len(beams))
-    return _to_tool_result(results, len(beams), succeeded, "beams")
+    return _to_tool_result(results, len(beams), succeeded, "beams", commit_success)
 
 
 @modeling_provider.tool(tags={"modeling"}, annotations={"readOnlyHint": False, "destructiveHint": False})
@@ -205,8 +359,8 @@ def place_columns(columns: Annotated[list[ColumnInput], Field(description="List 
     ```json
     {
       "columns": [
-        {"base": {"x": 0, "y": 0, "z": 0}, "height": 3000, "profile": "400*400", "material": "C30/37", "tekla_class": 10},
-        {"base": {"x": 5000, "y": 0, "z": 0}, "height": 3000, "profile": "400*400", "material": "C30/37", "tekla_class": 10}
+        {"base_point": {"x": 0, "y": 0, "z": 0}, "height": 3000, "profile": "400*400", "material": "C30/37", "tekla_class": 10},
+        {"base_point": {"x": 5000, "y": 0, "z": 0}, "height": 3000, "profile": "400*400", "material": "C30/37", "tekla_class": 10}
       ]
     }
     ```
@@ -236,9 +390,9 @@ def place_columns(columns: Annotated[list[ColumnInput], Field(description="List 
             logger.exception("Failed to insert element: %s", str(e))
             results.append(PlacementResult(success=False, message=str(e)))
 
-    results, succeeded, _ = _commit_or_fail(results, succeeded, model.commit_changes(), f"placing {succeeded} columns")
+    commit_success = model.commit_changes()
     logger.info("Placed %d of %d columns", succeeded, len(columns))
-    return _to_tool_result(results, len(columns), succeeded, "columns")
+    return _to_tool_result(results, len(columns), succeeded, "columns", commit_success)
 
 
 @modeling_provider.tool(tags={"modeling"}, annotations={"readOnlyHint": False, "destructiveHint": False})
@@ -258,7 +412,7 @@ def place_panels(panels: Annotated[list[PanelInput], Field(description="List of 
     ```json
     {
       "panels": [
-        {"start": {"x": 0, "y": 0, "z": 0}, "end": {"x": 3000, "y": 0, "z": 0}, "profile": "3000*200", "material": "C30/37", "tekla_class": 1}
+        {"start_point": {"x": 0, "y": 0, "z": 0}, "end_point": {"x": 3000, "y": 0, "z": 0}, "profile": "3000*200", "material": "C30/37", "tekla_class": 1}
       ]
     }
     ```
@@ -286,9 +440,9 @@ def place_panels(panels: Annotated[list[PanelInput], Field(description="List of 
             logger.exception("Failed to insert element: %s", str(e))
             results.append(PlacementResult(success=False, message=str(e)))
 
-    results, succeeded, _ = _commit_or_fail(results, succeeded, model.commit_changes(), f"placing {succeeded} panels")
+    commit_success = model.commit_changes()
     logger.info("Placed %d of %d panels", succeeded, len(panels))
-    return _to_tool_result(results, len(panels), succeeded, "panels")
+    return _to_tool_result(results, len(panels), succeeded, "panels", commit_success)
 
 
 @modeling_provider.tool(tags={"modeling"}, annotations={"readOnlyHint": False, "destructiveHint": False})
@@ -352,12 +506,27 @@ def place_slabs(slabs: Annotated[list[SlabInput], Field(description="List of sla
             logger.exception("Failed to insert slab: %s", str(e))
             results.append(PlacementResult(success=False, message=str(e)))
 
-    results, succeeded, _ = _commit_or_fail(results, succeeded, model.commit_changes(), f"placing {succeeded} slabs")
+    commit_success = model.commit_changes()
     logger.info("Placed %d of %d slabs", succeeded, len(slabs))
-    return _to_tool_result(results, len(slabs), succeeded, "slabs")
+    return _to_tool_result(results, len(slabs), succeeded, "slabs", commit_success)
 
 
 def _move_or_copy_elements(dx: float, dy: float, dz: float, copy: bool) -> ToolResult:
+    """
+    Move or copy the selected elements by a displacement.
+
+    Args:
+        dx: X displacement
+        dy: Y displacement
+        dz: Z displacement
+        copy: Copy instead of move
+
+    Returns:
+        Batch placement tool result
+
+    Raises:
+        ValueError: If all displacements are zero
+    """
     action = "Copied" if copy else "Moved"
     verb = "copying" if copy else "moving"
     op = "copy" if copy else "move"
@@ -374,34 +543,73 @@ def _move_or_copy_elements(dx: float, dy: float, dz: float, copy: bool) -> ToolR
     # A part reached through several selected objects (e.g. a part selected together with
     # its assembly) must be moved or copied only once, otherwise it is displaced twice
     handled_ids: set[int] = set()
+    objects = [item for obj in wrap_model_objects(selected_objects) for item in _collect_parts(obj)]
+    # A rebar, cut, weld or bolt group whose carrier part is moved too goes along with it,
+    # so moving it as well would displace it twice. Collected first, as a child may come before its father
+    part_ids = {item.id for item in objects if isinstance(item, TeklaPart)}
+    carried = 0
+    moved_ids: set[int] = set()
+    # Children whose carrier part is selected, settled once it is known whether that part was moved
+    children: list[TeklaModelObject] = []
 
-    for obj in wrap_model_objects(selected_objects):
-        for part in _collect_parts(obj):
-            if part.id in handled_ids:
-                continue
-            handled_ids.add(part.id)
+    for part in objects:
+        if part.id in handled_ids:
+            continue
+        handled_ids.add(part.id)
+        if _carrier_ids(part) & part_ids:
+            children.append(part)
+            continue
+        try:
+            # MoveObject returns False and CopyObject None on failure, neither raises
+            if copy:
+                done = Operation.CopyObject(part.model_object, move_vec) is not None
+            else:
+                done = bool(Operation.MoveObject(part.model_object, move_vec))
+        except Exception as e:
+            logger.exception("Failed to %s part %s: %s", op, part.guid, str(e))
+            results.append(PlacementResult(success=False, guid=part.guid, message=str(e)))
+            continue
+        if done:
+            succeeded += 1
+            moved_ids.add(part.id)
+            results.append(PlacementResult(success=True, guid=part.guid))
+        else:
+            logger.warning("Tekla refused to %s %s", op, part.guid)
+            results.append(PlacementResult(success=False, guid=part.guid, message=f"Tekla refused to {op} the object"))
+
+    # A child went along only if its carrier part was actually moved or copied
+    for child in children:
+        if _carrier_ids(child) & moved_ids:
+            carried += 1
+        else:
+            results.append(PlacementResult(success=False, guid=child.guid, message=f"Not {action.lower()}, as the part that carries it failed to {op}"))
+
+    if not copy:
+        for bolt in _joint_bolts(objects, moved_ids, handled_ids):
+            guid = bolt.Identifier.GUID.ToString()
             try:
-                if copy:
-                    Operation.CopyObject(part.model_object, move_vec)
-                else:
-                    Operation.MoveObject(part.model_object, move_vec)
-                succeeded += 1
-                results.append(PlacementResult(success=True, guid=part.guid))
+                done = bool(Operation.MoveObject(bolt, move_vec))
+                error = "" if done else "Tekla refused to move it"
             except Exception as e:
-                logger.exception("Failed to %s part %s: %s", op, part.guid, str(e))
-                results.append(PlacementResult(success=False, message=str(e)))
+                logger.exception("Failed to move bolt group %s joining moved parts: %s", guid, str(e))
+                done, error = False, str(e)
+            if done:
+                carried += 1
+            else:
+                results.append(PlacementResult(success=False, guid=guid, message=f"Bolt group joining moved parts was not moved: {error}"))
 
     total = len(results)
-    results, succeeded, commit_success = _commit_or_fail(results, succeeded, model.commit_changes(), f"{verb} {succeeded} elements")
-    logger.info("%s %d of %d elements (dx=%.0f dy=%.0f dz=%.0f)", action, succeeded, total, dx, dy, dz)
+    commit_success = model.commit_changes()
+    logger.info("%s %d of %d elements, %d carried along by their parts (dx=%.0f dy=%.0f dz=%.0f)", action, succeeded, total, carried, dx, dy, dz)
+    carried_note = f", {carried} more went along with their parts" if carried else ""
     return ToolResult(
         structured_content=BatchPlacementResult(
-            success=succeeded == total and total > 0,
+            success=commit_success and succeeded == total and total > 0,
             total=total,
             succeeded=succeeded,
             failed=total - succeeded,
             results=results,
-            message=f"{action} {succeeded} of {total} elements" if commit_success else f"Commit failed: {action} reverted",
+            message=f"{action} {succeeded} of {total} elements{carried_note}{_commit_failure_note(commit_success, f'{verb} {succeeded} elements')}",
         ).model_dump(mode="json", exclude_none=True)
     )
 
@@ -415,6 +623,10 @@ def move_elements(
 ) -> ToolResult:
     """
     Moves all selected elements by a displacement offset relative to their current positions.
+
+    A rebar, cut, weld or bolt group selected together with the part that carries it is moved
+    once, along with that part. A bolt group joining moved parts is moved with them even when
+    it is not selected.
 
     ## COORDINATE SYSTEM
     X, Y = horizontal plane, Z = vertical (height, mm). Z+ is up.
@@ -437,6 +649,9 @@ def copy_elements(
     """
     Copies all selected elements by a displacement offset relative to their current positions.
 
+    A rebar, cut, weld or bolt group selected together with the part that carries it is copied
+    once, along with that part.
+
     ## COORDINATE SYSTEM
     X, Y = horizontal plane, Z = vertical (height, mm). Z+ is up.
     dx, dy, dz are relative offsets - not absolute coordinates.
@@ -448,15 +663,45 @@ def copy_elements(
     return _move_or_copy_elements(dx, dy, dz, copy=True)
 
 
+def _check_grid_axis(axis: str, coordinates: list[float], labels: list[str]) -> None:
+    """
+    Check the coordinates and labels of one grid axis.
+
+    The coordinates may come in any order, Tekla places each line at its own coordinate.
+
+    Args:
+        axis: Axis name for the error message
+        coordinates: Absolute coordinates
+        labels: Line labels, empty for Tekla's default labels
+
+    Raises:
+        ValueError: If there are fewer than two coordinates, a repeated coordinate, a label count that
+            does not match, or a label with whitespace
+    """
+    if len(coordinates) < 2:
+        raise ValueError(f"At least two {axis} coordinates required")
+    if not all(math.isfinite(c) for c in coordinates):
+        raise ValueError(f"{axis} coordinates must be finite numbers, got {coordinates}")
+    repeated = sorted({c for c in coordinates if coordinates.count(c) > 1})
+    if repeated:
+        raise ValueError(f"{axis} coordinates {repeated} are given more than once")
+    if labels and len(labels) != len(coordinates):
+        raise ValueError(f"{len(labels)} {axis} labels given for {len(coordinates)} {axis} coordinates, give one label per coordinate")
+    # Tekla stores the labels as one space separated string, so a space would split a label in two
+    spaced = [label for label in labels if not label.strip() or any(c.isspace() for c in label)]
+    if spaced:
+        raise ValueError(f"{axis} labels {spaced} are empty or contain whitespace, which would shift every later label")
+
+
 @modeling_provider.tool(tags={"modeling"}, annotations={"readOnlyHint": False, "destructiveHint": False})
 @mcp_handler(scope="tool")
 def place_grid(
-    x: Annotated[list[float], Field(description="Absolute X axis coordinates (mm), e.g. [0, 5000, 10000]")],
-    y: Annotated[list[float], Field(description="Absolute Y axis coordinates (mm)")],
-    z: Annotated[list[float], Field(description="Absolute Z axis coordinates (storey heights, mm)")] = [],
-    x_labels: Annotated[list[str], Field(description="Labels for X axis lines")] = [],
-    y_labels: Annotated[list[str], Field(description="Labels for Y axis lines")] = [],
-    z_labels: Annotated[list[str], Field(description="Labels for Z axis lines")] = [],
+    x: Annotated[list[GridCoordinate], Field(description="Absolute X axis coordinates (mm), e.g. [0, 5000, 10000]. At least two, each once")],
+    y: Annotated[list[GridCoordinate], Field(description="Absolute Y axis coordinates (mm). At least two, each once")],
+    z: Annotated[list[GridCoordinate], Field(description="Absolute Z levels (mm), e.g. [0, 3000]. At least two, each once, Tekla does not show a grid with fewer")],
+    x_labels: Annotated[list[str], Field(description="Labels for X axis lines, one per coordinate in the same order, without spaces")] = [],
+    y_labels: Annotated[list[str], Field(description="Labels for Y axis lines, one per coordinate in the same order, without spaces")] = [],
+    z_labels: Annotated[list[str], Field(description="Labels for Z levels, one per coordinate in the same order, without spaces")] = [],
     origin: Annotated[PointInput | None, Field(description="Grid origin point (mm). Defaults to (0, 0, 0)")] = None,
     name: Annotated[str | None, Field(description="Grid name")] = None,
 ) -> ToolResult:
@@ -467,8 +712,8 @@ def place_grid(
     X, Y = horizontal plane, Z = vertical (height, mm). Z+ is up.
 
     ## EXAMPLES
-    # Simple 3 x 2 grid, 5 m spacing
-    place_grid(x=[0, 5000, 10000], y=[0, 5000])
+    # Simple 3 x 2 grid, 5 m spacing, one 3 m storey
+    place_grid(x=[0, 5000, 10000], y=[0, 5000], z=[0, 3000])
 
     # Named grid with labels and storeys
     place_grid(
@@ -479,19 +724,15 @@ def place_grid(
         name="MAIN_GRID",
     )
     """
-    if len(x) < 2:
-        raise ValueError("At least two X coordinates required")
-    if len(y) < 2:
-        raise ValueError("At least two Y coordinates required")
-
-    resolved_z = z or []
+    for axis, coordinates, labels in (("X", x, x_labels), ("Y", y, y_labels), ("Z", z, z_labels)):
+        _check_grid_axis(axis, coordinates, labels)
 
     grid = Grid()
     if name:
         grid.Name = name
     grid.CoordinateX = format_coordinate_string(x)
     grid.CoordinateY = format_coordinate_string(y)
-    grid.CoordinateZ = format_coordinate_string(resolved_z) if resolved_z else ""
+    grid.CoordinateZ = format_coordinate_string(z)
     if x_labels:
         grid.LabelX = " ".join(x_labels)
     if y_labels:
@@ -511,7 +752,7 @@ def place_grid(
         logger.error("commit_changes() failed after inserting grid")
         raise RuntimeError("Grid insertion failed: commit_changes() returned false")
     guid = grid.Identifier.GUID.ToString()
-    logger.info("Placed grid guid=%s (x=%d, y=%d, z=%d lines)", guid, len(x), len(y), len(resolved_z))
+    logger.info("Placed grid guid=%s (x=%d, y=%d, z=%d lines)", guid, len(x), len(y), len(z))
     return ToolResult(structured_content={"status": "success", "guid": guid, "name": grid.Name})
 
 
@@ -528,8 +769,14 @@ def delete_elements() -> ToolResult:
     deleted = 0
     failed_count = 0
     for obj in objects:
+        # An exception must not abort the loop, the objects deleted so far still need the commit
+        try:
+            success = obj.Delete()
+        except Exception as e:
+            logger.exception("Deleting %s (%s) raised: %s", type(obj).__name__, obj.Identifier.GUID, str(e))
+            success = False
         # An attached object listed after its father part is already gone with it, which still counts as deleted
-        if obj.Delete() or model.model.SelectModelObject(obj.Identifier) is None:
+        if success or model.model.SelectModelObject(obj.Identifier) is None:
             deleted += 1
         else:
             failed_count += 1
@@ -542,17 +789,10 @@ def delete_elements() -> ToolResult:
     if not deleted:
         status = "error"
         message = f"None of the {count} objects could be deleted"
-    elif not commit_success:
-        logger.error("commit_changes() failed after deleting %d objects", deleted)
-        status = "error"
-        # The deletions already ran in the open model, only saving them failed
-        message = f"Deleted {deleted} of {count} objects but commit_changes() failed, the deletions may not be saved"
-    elif failed_count:
-        status = "partial"
-        message = f"Deleted {deleted} of {count} objects"
     else:
-        status = "success"
-        message = f"Deleted {deleted} of {count} objects"
+        # A failed commit does not undo the deletes, so the status reflects the deletes themselves
+        status = "partial" if failed_count else "success"
+        message = f"Deleted {deleted} of {count} objects{_commit_failure_note(bool(commit_success), f'deleting {deleted} objects')}"
 
     logger.info("Deleted %d of %d objects (commit: %s)", deleted, count, commit_success)
     result: dict[str, Any] = {

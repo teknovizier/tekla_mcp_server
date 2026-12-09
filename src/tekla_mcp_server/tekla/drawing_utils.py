@@ -10,7 +10,7 @@ if TYPE_CHECKING:
 from tekla_mcp_server.config import get_tolerance
 from tekla_mcp_server.init import logger
 from tekla_mcp_server.models import StringFilterOption, StringMatchType
-from tekla_mcp_server.utils import BBox
+from tekla_mcp_server.geometry import BBox
 from tekla_mcp_server.tekla.loader import (
     Cloud,
     DrawingColors,
@@ -110,6 +110,9 @@ def categorize_drawing_object(obj: Any) -> str:
     objects (clouds, lines, shapes) which are excluded from the default.
 
     LeaderLine falls into 'other', which is excluded from every type_filter value.
+
+    Args:
+        obj: Drawing object to classify
 
     Returns:
         One of: 'dimensions', 'marks', 'text', 'graphics', 'other'.

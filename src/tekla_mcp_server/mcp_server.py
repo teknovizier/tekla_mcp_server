@@ -43,7 +43,16 @@ class ReadOnlyToolFilter(Transform):
     """
 
     async def list_tools(self, tools):
-        return [t for t in tools if t.annotations and t.annotations.readOnlyHint]
+        """
+        Keep only tools annotated as read-only.
+
+        Args:
+            tools: Tools to filter
+
+        Returns:
+            Read-only tools
+        """
+        return [t for t in tools if t.annotations and t.annotations.read_only_hint]
 
 
 mcp = FastMCP("Tekla MCP Server")

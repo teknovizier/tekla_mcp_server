@@ -45,7 +45,7 @@ from tekla_mcp_server.drawing_export import (
     pdf_print_options_outputs_single_file,
 )
 from tekla_mcp_server.tekla.filter_builder import to_filter_option
-from tekla_mcp_server.tekla.utils import ensure_macro_installed, ensure_export_settings_installed, get_available_attribute_files
+from tekla_mcp_server.tekla.utils import ensure_macro_installed, ensure_export_settings_installed, get_available_attribute_files, wait_for_macro
 from tekla_mcp_server.providers.operations_provider import run_macro
 from tekla_mcp_server.tekla.drawing_utils import (
     matches_string_filter,
@@ -72,7 +72,7 @@ from tekla_mcp_server.dxf_operations import (
     AttachTargets,
     MARK_CLOUD_MARGIN,
 )
-from tekla_mcp_server.utils import BBox
+from tekla_mcp_server.geometry import BBox
 from tekla_mcp_server.tekla.wrappers.drawing import TeklaDrawing
 from tekla_mcp_server.tekla.wrappers.drawing_handler import TeklaDrawingHandler
 from tekla_mcp_server.tekla.wrappers.model import TeklaModel
@@ -123,6 +123,13 @@ def _describe_wrapped_object(wrapped: Any, attr_names: tuple[str, ...]) -> dict[
     and appends the bolt sub-object for a `TeklaBoltGroup`. Shared by
     `_describe_model_object` and `_find_unmarked_in_view` so both describe an
     object the same way (omit-when-None policy, identical bolt fields).
+
+    Args:
+        wrapped: Wrapped model object
+        attr_names: Attributes to read
+
+    Returns:
+        Descriptor fields
     """
     entry: dict[str, Any] = {}
     for attr in attr_names:
@@ -148,6 +155,13 @@ def _describe_model_object(guid: str, model_obj: ModelObject) -> dict[str, Any]:
     type is supported (parts, assemblies, reinforcement). Bolts additionally
     report their standard, size, count and connected parts. Types with no wrapper
     fall back to the raw object's name so nothing is dropped.
+
+    Args:
+        guid: Object GUID
+        model_obj: Tekla model object
+
+    Returns:
+        Object record
     """
     # Use .NET type name (Beam, Column, etc.) as element_type identifier
     entry: dict[str, Any] = {"guid": guid, "element_type": type(model_obj).__name__}
@@ -185,7 +199,16 @@ class EmbeddedDetail:
 
 
 def _describe_embedded_detail(guid: str, assembly: TeklaAssembly) -> EmbeddedDetail:
-    """Build an `EmbeddedDetail` record from an embedded detail subassembly."""
+    """
+    Build an `EmbeddedDetail` record from an embedded detail subassembly.
+
+    Args:
+        guid: Assembly GUID
+        assembly: Embedded detail assembly
+
+    Returns:
+        Embedded detail record
+    """
     return EmbeddedDetail(guid=guid, name=assembly.name or None, position=assembly.position or None)
 
 
@@ -223,6 +246,9 @@ def _resolve_view_model_objects(view: TeklaDrawingView, model: TeklaModel, promo
         Tuple of (resolved items, total_count, unresolved_count). `total_count`
         excludes `DrawingConnection` objects, `unresolved_count` counts objects
         whose model object could not be resolved.
+
+    Raises:
+        RuntimeError: If the view's model objects cannot be enumerated.
     """
     # Sheet view aggregates model objects from all child views - it has none of its own
     if view.is_sheet:
@@ -620,6 +646,12 @@ def _wait_for_new_files(directory: Path, pattern: str, before: set[Path], expect
     """
 
     def _scan() -> list[Path]:
+        """
+        List new files matching the pattern.
+
+        Returns:
+            New files, sorted
+        """
         return sorted(set(directory.glob(pattern)) - before) if directory.is_dir() else []
 
     produced = _scan()
@@ -633,11 +665,35 @@ def _wait_for_new_files(directory: Path, pattern: str, before: set[Path], expect
     return produced
 
 
+def _check_macro_result(result_file: Path, macro_name: str) -> None:
+    """
+    Raise if a Document Manager macro did not report success in its result file.
+
+    The print and export macros write 'OK' or 'ERROR: <reason>' once they finish,
+    because a macro has no other way to hand a failure back to the caller.
+
+    Args:
+        result_file: Result file the macro writes next to its `.tmp` input.
+        macro_name: Macro file name, used in the error message.
+
+    Raises:
+        RuntimeError: If the result file is missing or does not say 'OK'.
+    """
+    if not result_file.exists():
+        raise RuntimeError(f"Macro '{macro_name}' finished without writing '{result_file.name}'.")
+    result = result_file.read_text(encoding="utf-8-sig").strip()
+    if result != "OK":
+        raise RuntimeError(f"Macro '{macro_name}' failed: {result.removeprefix('ERROR: ')}")
+
+
 def _close_print_dialog() -> None:
     """Close the Document Manager print dialog after a print, logging on failure."""
     close_result = run_macro(macro_name="TeklaMCPClosePrintDialog.cs")
     if close_result.structured_content.get("status") != "success":
         logger.warning("Failed to close print dialog after print")
+        return
+    # Wait so the next tool call does not find Tekla still busy with this macro
+    wait_for_macro("TeklaMCPClosePrintDialog.cs")
 
 
 def _run_print_macro(model_path: str, setting_name: str, marks: list[str], poll: Callable[[], _T]) -> _T:
@@ -645,9 +701,10 @@ def _run_print_macro(model_path: str, setting_name: str, marks: list[str], poll:
     Run the shared print macro for `marks` using the named print setting.
 
     Writes `print.tmp` (a `SETTING=<name>` line plus one mark per line) for the
-    macro to consume, runs the macro, then calls `poll` to verify the output.
-    Closes the print dialog after `poll` returns (closing earlier would cancel
-    the print) so the next call doesn't hit an already-open dialog.
+    macro to consume, runs the macro and waits for it to finish, then calls
+    `poll` to verify the output. Always closes the print dialog afterwards,
+    after `poll` returns (closing earlier would cancel the print) or fails, so
+    the next call doesn't hit an already-open dialog.
 
     Args:
         model_path: Path to the open Tekla model.
@@ -658,23 +715,35 @@ def _run_print_macro(model_path: str, setting_name: str, marks: list[str], poll:
 
     Returns:
         Whatever `poll` returns.
+
+    Raises:
+        RuntimeError: If the print macro fails.
     """
     ensure_macro_installed("TeklaMCPPrintDrawings.cs", category="modeling")
     ensure_macro_installed("TeklaMCPClosePrintDialog.cs", category="modeling")
 
     data_dir = get_mcp_data_dir(model_path)
     print_file = data_dir / "print.tmp"
+    result_file = data_dir / "print.result"
+    result_file.unlink(missing_ok=True)
     print_file.write_text(f"SETTING={setting_name}\n" + "\n".join(marks), encoding="utf-8")
 
+    macro_started = False
     try:
         macro_result = run_macro(macro_name="TeklaMCPPrintDrawings.cs")
         if macro_result.structured_content.get("status") != "success":
             raise RuntimeError("Print macro failed. Ensure the print setting exists in Document Manager.")
-        result = poll()
-        _close_print_dialog()
-        return result
+        macro_started = True
+        # RunMacro only starts the macro. It reads `print.tmp` and drives the dialog up to
+        # the Print click, so deleting the file or closing the dialog before it ends breaks it
+        wait_for_macro("TeklaMCPPrintDrawings.cs")
+        _check_macro_result(result_file, "TeklaMCPPrintDrawings.cs")
+        return poll()
     finally:
         print_file.unlink(missing_ok=True)
+        result_file.unlink(missing_ok=True)
+        if macro_started:
+            _close_print_dialog()
 
 
 @drawings_provider.tool(tags={"drawings"}, annotations={"readOnlyHint": True, "destructiveHint": False})
@@ -790,6 +859,12 @@ def print_drawings(
             expected_files = 1 if single_file_output else group_size
 
             def _poll() -> list[Path]:
+                """
+                Wait for the printed PDF files to appear.
+
+                Returns:
+                    New PDF files in the output folder
+                """
                 return _wait_for_new_files(Path(output_dir), "*.pdf", before_files, expected_files, get_export_timeout())
 
             logger.info("Printing %d drawing(s) [%s, %s, multi_sheet=%s, single_file=%s] -> %s", group_size, paper_size_str, orientation, is_multi_sheet, single_file_output, output_dir)
@@ -845,6 +920,9 @@ def _close_export_dialog() -> None:
     close_result = run_macro(macro_name="TeklaMCPCloseExportDialog.cs")
     if close_result.structured_content.get("status") != "success":
         logger.warning("Failed to close export dialog after export")
+        return
+    # Wait so the next tool call does not find Tekla still busy with this macro
+    wait_for_macro("TeklaMCPCloseExportDialog.cs")
 
 
 def _run_export_macro(model_path: str, setting_name: str, marks: list[str], poll: Callable[[], _T]) -> _T:
@@ -852,9 +930,10 @@ def _run_export_macro(model_path: str, setting_name: str, marks: list[str], poll
     Run the shared export macro for `marks` using the named export setting.
 
     Writes `export.tmp` (a `SETTING=<name>` line plus one mark per line) for the
-    macro to consume, runs the macro, then calls `poll` to verify the output.
-    Closes the export dialog after `poll` returns (closing earlier would cancel
-    the export).
+    macro to consume, runs the macro and waits for it to finish, then calls
+    `poll` to verify the output. Always closes the export dialog afterwards,
+    after `poll` returns (closing earlier would cancel the export) or fails, so
+    the next call doesn't hit an already-open dialog.
 
     Args:
         model_path: Path to the open Tekla model.
@@ -865,23 +944,35 @@ def _run_export_macro(model_path: str, setting_name: str, marks: list[str], poll
 
     Returns:
         Whatever `poll` returns.
+
+    Raises:
+        RuntimeError: If the export macro fails.
     """
     ensure_macro_installed("TeklaMCPExportDrawings.cs", category="modeling")
     ensure_macro_installed("TeklaMCPCloseExportDialog.cs", category="modeling")
 
     data_dir = get_mcp_data_dir(model_path)
     export_file = data_dir / "export.tmp"
+    result_file = data_dir / "export.result"
+    result_file.unlink(missing_ok=True)
     export_file.write_text(f"SETTING={setting_name}\n" + "\n".join(marks), encoding="utf-8")
 
+    macro_started = False
     try:
         macro_result = run_macro(macro_name="TeklaMCPExportDrawings.cs")
         if macro_result.structured_content.get("status") != "success":
             raise RuntimeError("Export macro failed. Ensure the export setting exists in Document Manager.")
-        result = poll()
-        _close_export_dialog()
-        return result
+        macro_started = True
+        # RunMacro only starts the macro. It reads `export.tmp` and drives the dialog up to
+        # the Export click, so deleting the file or closing the dialog before it ends breaks it
+        wait_for_macro("TeklaMCPExportDrawings.cs")
+        _check_macro_result(result_file, "TeklaMCPExportDrawings.cs")
+        return poll()
     finally:
         export_file.unlink(missing_ok=True)
+        result_file.unlink(missing_ok=True)
+        if macro_started:
+            _close_export_dialog()
 
 
 @drawings_provider.tool(tags={"drawings"}, annotations={"readOnlyHint": True, "destructiveHint": False})
@@ -956,6 +1047,15 @@ def export_drawings(
         before_files = set(Path(output_dir).glob(f"*{ext}"))
 
     def _poll() -> list[Path]:
+        """
+        Wait for the exported files to appear.
+
+        Returns:
+            New export files
+
+        Raises:
+            RuntimeError: If the output directory is missing
+        """
         # Named-setting mode: the customer setting owns the output dir and naming,
         # which we cannot predict, so there is nothing to verify.
         if output_dir is None or not ext:
@@ -1054,6 +1154,13 @@ def _resolve_drawing_views(handler: TeklaDrawingHandler, active: TeklaDrawing) -
 
     Shared by `get_drawing_views` and `check_drawing_collisions` so both reuse
     one Tekla API enumeration instead of each doing their own.
+
+    Args:
+        handler: Drawing handler
+        active: Active drawing
+
+    Returns:
+        Tuple of (Tekla views, view dicts, sheet count)
     """
     # Authoritative source for sheet_count/tiling math below - not guaranteed
     # identical to the sheet view's own width/height in the dict representation
@@ -1255,7 +1362,15 @@ _REINFORCEMENT_TYPES = (BaseRebarGroup, RebarMesh, RebarStrand, SingleRebar)
 
 
 def _classify_unmarked_category(model_obj: ModelObject) -> str | None:
-    """Bucket a resolved model object into `parts`/`reinforcement`/`bolts`, or None if it is none of those."""
+    """
+    Bucket a resolved model object into `parts`/`reinforcement`/`bolts`, or None if it is none of those.
+
+    Args:
+        model_obj: Tekla model object
+
+    Returns:
+        Category name or None
+    """
     # BoltGroup covers every bolt arrangement (BoltArray, BoltXYList, BoltCircle)
     if isinstance(model_obj, BoltGroup):
         return "bolts"
@@ -1270,11 +1385,19 @@ def _find_unmarked_in_view(view: TeklaDrawingView, model: TeklaModel, wanted_cat
     """
     Diff one view's model objects against its marks, scoped to `wanted_categories`.
 
+    Args:
+        view: Drawing view
+        model: Tekla model
+        wanted_categories: Categories to check
+
     Returns:
         Tuple of (every checked unit, the subset with no mark, count of view
         objects that could not be resolved to a model object). The unresolved
         count is surfaced so a checker that quietly dropped objects does not
         report a clean result.
+
+    Raises:
+        RuntimeError: If the view's marks cannot be enumerated.
     """
     # Sheet view aggregates objects from all child views - it has none of its own
     if view.is_sheet:
@@ -1770,6 +1893,14 @@ def _export_one_drawing_to_dxf(model_path: str, plotfiles_dir: Path, mark: str) 
     file by snapshotting Plotfiles/ before and after, so the single new file is
     unambiguously this mark's DXF.
 
+    Args:
+        model_path: Open model path
+        plotfiles_dir: Model Plotfiles directory
+        mark: Drawing mark
+
+    Returns:
+        Exported DXF path
+
     Raises:
         RuntimeError: If zero or more than one new DXF appears within the
             configured timeout (`get_export_timeout`, default 120s).
@@ -1778,6 +1909,15 @@ def _export_one_drawing_to_dxf(model_path: str, plotfiles_dir: Path, mark: str) 
     timeout = get_export_timeout()
 
     def _poll() -> Path:
+        """
+        Wait for the single new DXF of this mark.
+
+        Returns:
+            New DXF path
+
+        Raises:
+            RuntimeError: If not exactly one new DXF appears
+        """
         produced = _wait_for_new_files(plotfiles_dir, "TEKLA_MCP_*.dxf", before, 1, timeout, wait_message=f"Waiting for DXF to appear in Plotfiles/ for mark '{mark}'...")
         if not produced:
             raise RuntimeError(f"No DXF appeared in Plotfiles/ after {timeout:g}s for mark '{mark}'. Check the {COLLISION_EXPORT_SETTING} export setting output directory.")
@@ -1803,6 +1943,9 @@ def _export_drawings_to_dxf(
         model_path: Path to the open Tekla model.
         plotfiles_dir: The model's Plotfiles/ directory.
         expected_marks: Marks of all drawings being exported.
+
+    Returns:
+        DXF paths by mark
 
     Raises:
         RuntimeError: If any mark's export does not produce exactly one new
@@ -1874,6 +2017,13 @@ def _run_dxf_drawing_check(
     per_drawing_results: list[dict[str, Any]] = []
 
     def _fail(mark: str, message: str) -> None:
+        """
+        Record and log a per-drawing error.
+
+        Args:
+            mark: Drawing mark
+            message: Error message
+        """
         per_drawing_results.append({"mark": mark, "status": "error", "message": message})
         logger.warning("%s: %s", log_prefix, message)
 
@@ -1931,7 +2081,9 @@ def check_drawing_collisions(
     Detect mark collisions in selected drawings by exporting to DXF and analysing geometry overlaps.
 
     Select drawings in the Document Manager first or pass the `marks` parameter.
-    Magenta revision clouds are drawn at every found collision.
+    A revision cloud is drawn at every found collision, colored by category: Red for
+    geometry/view-frame collisions, Blue for mark overlaps, Cyan for views outside the
+    sheet grid and content outside the sheet.
     """
     all_issues: list = []
     total_clouds_drawn = 0
@@ -1940,6 +2092,17 @@ def check_drawing_collisions(
     # Per drawing: read its DXF, run collision checks, draw a colored revision
     # cloud per issue in the sheet view, then commit
     def _process(handler: TeklaDrawingHandler, drawing: TeklaDrawing, dxf_path: Path) -> dict[str, Any]:
+        """
+        Check one drawing DXF for collisions.
+
+        Args:
+            handler: Drawing handler
+            drawing: Drawing to check
+            dxf_path: Exported DXF path
+
+        Returns:
+            Per-drawing result
+        """
         nonlocal total_clouds_drawn, total_cloud_failures
         mark = drawing.mark
         # Read the DXF, flatten block inserts to sheet coordinates
@@ -2041,11 +2204,15 @@ def _dimension_lost_all_anchors(dim: Any) -> bool | None:
     A non-empty list must never rescue a geometrically unattached point,
     since Tekla keeps associativity for dimensions pointing at nothing.
 
-    Returns True if all anchors are gone, False if at least one remains, and
-    None if the anchor state could not be determined (API error). Callers
-    treat None as fail-open (fall back to the geometric test) but should count
-    it as a degraded check so a dangling dimension whose enumeration throws is
-    not silently reported as fine.
+    Callers treat None as fail-open (fall back to the geometric test) but
+    should count it as a degraded check so a dangling dimension whose
+    enumeration throws is not silently reported as fine.
+
+    Args:
+        dim: Drawing dimension
+
+    Returns:
+        True if all anchors are gone, False if one remains, None on API error
     """
     try:
         enum = dim.GetRelatedObjects()
@@ -2156,6 +2323,17 @@ def check_for_unattached_dimensions(
     # Per drawing: read its DXF, collect attach targets, find unattached
     # dimension points, cloud each in the sheet view, then commit
     def _process(handler: TeklaDrawingHandler, drawing: TeklaDrawing, dxf_path: Path) -> dict[str, Any]:
+        """
+        Check one drawing DXF for unattached dimensions.
+
+        Args:
+            handler: Drawing handler
+            drawing: Drawing to check
+            dxf_path: Exported DXF path
+
+        Returns:
+            Per-drawing result
+        """
         nonlocal total_unattached, total_checked, total_degraded, total_clouds_drawn, total_cloud_failures
         mark = drawing.mark
         doc = ezdxf.readfile(str(dxf_path))

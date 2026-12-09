@@ -16,13 +16,31 @@ from tekla_mcp_server.models import BaseComponent, ComponentType, TYPE_DEFAULTS
 from tekla_mcp_server.utils import mcp_handler
 from tekla_mcp_server.providers.operations_provider import run_macro
 from tekla_mcp_server.tekla.wrappers.model import TeklaModel
-from tekla_mcp_server.tekla.wrappers.model_object import wrap_model_objects
 from tekla_mcp_server.tekla.component_handlers import HandlerRegistry
 from tekla_mcp_server.tekla.loader import CustomPart, Int32, Part
-from tekla_mcp_server.tekla.utils import ensure_macro_installed, ensure_transformation_plane, get_wall_pairs, insert_component, insert_detail, wait_for_macro
+from tekla_mcp_server.tekla.utils import ensure_macro_installed, ensure_transformation_plane, find_catalog_component, get_wall_pairs, insert_component, insert_detail, wait_for_macro
 
 
 components_provider = LocalProvider()
+
+
+def _wanted_component_names(component_names: list[str]) -> dict[str, str]:
+    """
+    Map the lowercased component names to their given spelling.
+
+    Args:
+        component_names: Component names as given by the caller
+
+    Returns:
+        Lowercased name -> trimmed name
+
+    Raises:
+        ValueError: If every name is blank
+    """
+    wanted = {name.strip().lower(): name.strip() for name in component_names if name.strip()}
+    if not wanted:
+        raise ValueError("`component_names` must contain at least one non-blank name")
+    return wanted
 
 
 def _manage_components_on_selected_objects(
@@ -32,6 +50,22 @@ def _manage_components_on_selected_objects(
     *args: Any,
     **kwargs: Any,
 ) -> ToolResult:
+    """
+    Apply a component callback to the selected objects.
+
+    Args:
+        callback: Per-object component action
+        component: Component to apply
+        custom_properties_errors: Custom property errors
+        *args: Extra callback args
+        **kwargs: Extra callback kwargs
+
+    Returns:
+        Tool result with counts
+
+    Raises:
+        ValueError: If the component type is unsupported
+    """
     model = TeklaModel()
     selected_objects = model.get_selected_objects()
     if component.component_type in [ComponentType.DETAIL, ComponentType.COMPONENT]:
@@ -50,6 +84,21 @@ def _process_detail_or_component(
     *args: Any,
     **kwargs: Any,
 ) -> ToolResult:
+    """
+    Apply a detail or component callback to each selected part.
+
+    Args:
+        selected_objects: Selected model objects
+        callback: Per-object component action
+        model: Tekla model
+        component: Component to apply
+        custom_properties_errors: Custom property errors
+        *args: Extra callback args
+        **kwargs: Extra callback kwargs
+
+    Returns:
+        Tool result with counts
+    """
     processed_count = 0
     processed_components_count = 0
     errors: list[dict[str, Any]] = []
@@ -85,6 +134,9 @@ def _process_detail_or_component(
         status = "partial"
     elif processed_components_count:
         status = "success"
+    elif errors:
+        # Every object failed, which is an error, not just a call that had nothing to do
+        status = "error"
     else:
         status = "warning"
 
@@ -111,6 +163,24 @@ def _process_seam_or_connection(
     *args: Any,
     **kwargs: Any,
 ) -> ToolResult:
+    """
+    Apply a seam or connection callback to a selected wall pair.
+
+    Args:
+        selected_objects: Selected model objects
+        callback: Per-pair component action
+        model: Tekla model
+        component: Component to apply
+        custom_properties_errors: Custom property errors
+        *args: Extra callback args
+        **kwargs: Extra callback kwargs
+
+    Returns:
+        Tool result with counts
+
+    Raises:
+        ValueError: If not exactly two elements are selected
+    """
     count = selected_objects.GetSize()
     if count == 1:
         raise ValueError("Only one element selected. Please select two elements.")
@@ -145,6 +215,9 @@ def _process_seam_or_connection(
         status = "partial"
     elif processed_components_count:
         status = "success"
+    elif errors:
+        # Every object failed, which is an error, not just a call that had nothing to do
+        status = "error"
     else:
         status = "warning"
 
@@ -163,6 +236,18 @@ def _process_seam_or_connection(
 
 @ensure_transformation_plane
 def _put_single_component(model: TeklaModel, component: BaseComponent, selected_object: Any, *args: Any) -> int:
+    """
+    Insert a component into one object.
+
+    Args:
+        model: Tekla model
+        component: Component to insert
+        selected_object: Host object
+        *args: Unused extra args
+
+    Returns:
+        Number of inserted components
+    """
     handler = HandlerRegistry.get(component.name)
 
     context = {}
@@ -184,6 +269,18 @@ def _put_single_component(model: TeklaModel, component: BaseComponent, selected_
 
 @ensure_transformation_plane
 def _modify_single_component(model: TeklaModel, component: BaseComponent, selected_object: Any, *args: Any) -> int:
+    """
+    Modify matching components on one object.
+
+    Args:
+        model: Tekla model
+        component: Component with new properties
+        selected_object: Host object
+        *args: Unused extra args
+
+    Returns:
+        Number of modified components
+    """
     counter = 0
     component_def = get_config().get_component_by_tekla_name(component.name)
     has_schema = bool(component_def and component_def.get("custom_properties"))
@@ -191,7 +288,8 @@ def _modify_single_component(model: TeklaModel, component: BaseComponent, select
     comp_enum = selected_object.GetComponents()
     while comp_enum.MoveNext():
         comp = comp_enum.Current
-        if comp.Name == component.name:
+        # Names are matched regardless of case, like `remove_components` does
+        if comp.Name and comp.Name.lower() == component.name.strip().lower():
             if component.properties:
                 for key, value in component.properties.items():
                     if not has_schema and isinstance(value, int):
@@ -219,8 +317,16 @@ def put_components(
     - Then read `tekla://components/{component_key}` to get custom properties for a specific component.
     - Use Tekla config keys (e.g. `SpacBarsBottPri`, `BottGradePri`) as property names, NOT user-friendly descriptions.
     - Example: For 'MeshBars', read the schema to get: `SpacBarsBottPri` for 'bottom primary bars spacing', `BottGradePri` for 'bottom primary bars reinforcement grade'.
+    - A component not listed in `tekla://components` must exist in Tekla's component catalog, otherwise nothing is inserted.
     """
     component = BaseComponent(name=component_name, properties_set=properties_set, custom_properties=custom_properties or None)
+    # Configured components are trusted, as the catalog does not list some of them by name (e.g. 'Lifting Anchor').
+    # Any other name must be in the catalog: Tekla's failed insert of an unknown one still leaves its input point behind
+    if not get_config().get_component_by_tekla_name(component.name):
+        catalog_name = find_catalog_component(component.name)
+        if catalog_name is None:
+            raise ValueError(f"Component '{component.name}' is neither in `tekla://components` nor in Tekla's component catalog")
+        component.name = catalog_name
 
     result = _manage_components_on_selected_objects(_put_single_component, component)
     return result
@@ -234,9 +340,9 @@ def remove_components(
     """
     Remove components with the given names from selected elements.
     """
+    wanted = _wanted_component_names(component_names)
     model = TeklaModel()
     selected_objects = list(model.get_selected_objects())
-    wanted = {name.strip().lower(): name.strip() for name in component_names if name.strip()}
 
     matches: dict[str, Any] = {}  # component GUID -> component
     hosts: dict[str, list[Any]] = {}  # component GUID -> selected parts that hold it
@@ -256,23 +362,33 @@ def remove_components(
 
     removed: dict[str, int] = {}
     cleanup_hosts: dict[str, dict[int, Any]] = {}  # component name -> host part ID -> host part
+    kept_on_hosts: dict[str, set[int]] = {}  # component name -> IDs of host parts where a delete failed
     failed_count = 0
     for guid, comp in matches.items():
-        if comp.Delete():
+        # An exception must not abort the loop, the components deleted so far still need the cleanup and commit
+        try:
+            deleted = comp.Delete()
+        except Exception as e:
+            logger.exception("Deleting component '%s' (%s) raised: %s", comp.Name, comp.Identifier.GUID, str(e))
+            deleted = model.model.SelectModelObject(comp.Identifier) is None
+        if deleted:
             removed[comp.Name] = removed.get(comp.Name, 0) + 1
             for host in hosts[guid]:
                 cleanup_hosts.setdefault(comp.Name, {})[host.Identifier.ID] = host
         else:
             failed_count += 1
+            kept_on_hosts.setdefault(comp.Name, set()).update(host.Identifier.ID for host in hosts[guid])
             logger.warning("Failed to delete component '%s' (%s)", comp.Name, comp.Identifier.GUID)
 
     # Handlers clean up objects their component created outside itself (e.g. lifting anchor recess cuts).
-    # Only parts whose component was deleted are cleaned, so a failed delete keeps its recesses
+    # The cleanup works per part, not per component, so a part that still holds one of these components
+    # after a failed delete is left alone and keeps all its recesses
     cleaned_count = 0
     for name, parts in cleanup_hosts.items():
         handler = HandlerRegistry.get(name)
-        if handler and hasattr(handler, "pre_remove"):
-            cleaned_count += handler.pre_remove(list(parts.values()))
+        cleanable = [part for part_id, part in parts.items() if part_id not in kept_on_hosts.get(name, set())]
+        if handler and hasattr(handler, "post_remove") and cleanable:
+            cleaned_count += handler.post_remove(cleanable)
 
     commit_success: bool | None = None
     if removed:
@@ -312,9 +428,9 @@ def explode_components(
     """
     # The Open API has no explode method for components, so the bundled macro runs
     # Tekla's native command on a selection made of just the matched components
+    wanted = _wanted_component_names(component_names)
     model = TeklaModel()
     selected_objects = list(model.get_selected_objects())
-    wanted = {name.strip().lower(): name.strip() for name in component_names if name.strip()}
 
     matches: dict[str, Any] = {}  # component GUID -> component
     for obj in selected_objects:
@@ -336,7 +452,9 @@ def explode_components(
         EXPLODE_COMPONENTS_MACRO = "TeklaMCPExplodeSelectedComponents.cs"
         ensure_macro_installed(EXPLODE_COMPONENTS_MACRO, category="modeling")
         try:
-            TeklaModel.select_objects(matches.values())
+            # The macro explodes whatever is selected, so it must not run on the caller's own selection
+            if not TeklaModel.select_objects(matches.values()):
+                raise RuntimeError("Could not select the matched components, nothing was exploded.")
             macro_result = run_macro(macro_name=EXPLODE_COMPONENTS_MACRO)
             if macro_result.structured_content.get("status") != "success":
                 raise RuntimeError(f"Explode macro '{EXPLODE_COMPONENTS_MACRO}' failed.")
@@ -414,12 +532,13 @@ def get_components() -> ToolResult:
     schemas: dict[str, dict[str, Any]] = {}
     total_components = 0
 
-    for selected_object in wrap_model_objects(selected_objects):
+    # Raw objects, because the wrappers have no class for a CustomPart and would drop it
+    for selected_object in selected_objects:
         # Only Part and CustomPart support GetComponents()
-        if not isinstance(selected_object.model_object, (Part, CustomPart)):
+        if not isinstance(selected_object, (Part, CustomPart)):
             continue
         object_components: list[dict[str, Any]] = []
-        comp_enum = selected_object.model_object.GetComponents()
+        comp_enum = selected_object.GetComponents()
 
         while comp_enum.MoveNext():
             comp = comp_enum.Current
@@ -469,7 +588,7 @@ def get_components() -> ToolResult:
 
         elements_data.append(
             {
-                "guid": selected_object.guid,
+                "guid": selected_object.Identifier.GUID.ToString(),
                 "components": object_components,
             }
         )
@@ -500,7 +619,7 @@ def modify_components(
     - First call `get_components` to see current component values
     - Then call this tool with only the properties the user wants to change
     - Use Tekla config keys (e.g. `RecessLength`, `RecessHeight`), NOT user-friendly descriptions
-    - Only properties in `custom_properties` will be modified; all others remain unchanged
+    - Only properties in `custom_properties` will be modified, all others remain unchanged
     """
     component = BaseComponent(name=component_name, custom_properties=custom_properties)
 

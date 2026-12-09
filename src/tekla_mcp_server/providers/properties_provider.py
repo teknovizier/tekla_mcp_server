@@ -29,18 +29,68 @@ from tekla_mcp_server.tekla.wrappers.model_object import (
     TeklaReferenceModel,
     TeklaReferenceModelObject,
     TeklaReinforcement,
+    TeklaWeld,
     wrap_model_object,
     wrap_model_objects,
 )
 from tekla_mcp_server.tekla.loader import BooleanPart, CutPlane, EdgeChamfer, Fitting, Operation
 from tekla_mcp_server.tekla.template_attrs_parser import TemplateAttributeParser
-from tekla_mcp_server.tekla.utils import expand_to_parts, iterate_boolean_parts
+from tekla_mcp_server.tekla.utils import (
+    expand_to_parts,
+    get_all_bolt_items,
+    iterate_boolean_parts,
+)
 
 properties_provider = LocalProvider()
 
+# `clear_elements_udas` result key for each object type it clears
+_UDA_TYPE_KEYS: dict[type, str] = {
+    TeklaAssembly: "assemblies",
+    TeklaPart: "parts",
+    TeklaReinforcement: "reinforcements",
+    TeklaBoltGroup: "bolts",
+    TeklaWeld: "welds",
+    TeklaReferenceModelObject: "reference_objects",
+}
+
+# `set_elements_properties` parameters each object type takes, besides `user_properties` that every type takes
+_ASSEMBLY_PARAMETERS = frozenset({"name", "assembly_prefix", "assembly_start_number", "phase"})
+_SETTABLE_PARAMETERS: tuple[tuple[type, str, frozenset[str]], ...] = (
+    (TeklaAssembly, "assembly", _ASSEMBLY_PARAMETERS),
+    (TeklaPart, "part", _ASSEMBLY_PARAMETERS | {"profile", "material", "tekla_class", "finish", "part_prefix", "part_start_number"}),
+    (TeklaBoltGroup, "bolt", frozenset({"bolt_standard", "bolt_size", "bolt_cut_length", "bolt_extra_length", "bolt_tolerance", "bolt_type", "phase"})),
+    (
+        TeklaWeld,
+        "weld",
+        frozenset(
+            {
+                "weld_type_above",
+                "weld_type_below",
+                "weld_prefix_above",
+                "weld_prefix_below",
+                "weld_size_above",
+                "weld_size_below",
+                "weld_length_above",
+                "weld_length_below",
+                "weld_edge_around",
+                "weld_workshop_site",
+                "phase",
+            }
+        ),
+    ),
+)
+
 
 def _plane_to_dict(plane: Any) -> dict[str, dict[str, float]]:
-    """Convert the `Plane` of a fitting or cut plane to its origin and axes, in the current work plane."""
+    """
+    Convert the `Plane` of a fitting or cut plane to its origin and axes, in the current work plane.
+
+    Args:
+        plane: Tekla `Plane` object
+
+    Returns:
+        Origin and axis vectors
+    """
     return {
         "origin": {"x": plane.Origin.X, "y": plane.Origin.Y, "z": plane.Origin.Z},
         "axis_x": {"x": plane.AxisX.X, "y": plane.AxisX.Y, "z": plane.AxisX.Z},
@@ -81,6 +131,14 @@ def _compact_field_getters(obj: TeklaModelObject) -> dict[str, Callable[[], Any]
         }
     if isinstance(obj, TeklaBoltGroup):
         return {"material": lambda: obj.bolt_standard, "size": lambda: obj.bolt_size}
+    if isinstance(obj, TeklaWeld):
+        # A weld has no name or material. Its type and size tell welds apart, read from the side above
+        # the line unless only the side below has a weld
+        below_only = cache(lambda: obj.type_above == "none" and obj.type_below != "none")
+        return {
+            "name": lambda: obj.type_below if below_only() else obj.type_above,
+            "size": lambda: obj.size_below if below_only() else obj.size_above,
+        }
     if isinstance(obj, TeklaReferenceModelObject):
         # IFC objects often lack these properties, so a missing one is None, not an error
         ifc_props = cache(lambda: obj.get_multiple_report_properties(["NAME", "PROFILE", "MATERIAL"]))
@@ -160,7 +218,38 @@ def _get_compact_properties(selected_objects: Any) -> dict[str, Any]:
     }
 
 
+def _wrap_or_skip(selected_objects: Any, supported: tuple[type, ...], skipped_objects: list[dict[str, str]]) -> list[TeklaModelObject]:
+    """
+    Wrap the selected objects a mode reports and record the others.
+
+    Args:
+        selected_objects: Enumerator of the selected model objects
+        supported: Wrapper classes the mode reports
+        skipped_objects: Extended in place with the GUID and Tekla type of every other object
+
+    Returns:
+        Wrapped objects of the supported types, in selection order
+    """
+    wrapped: list[TeklaModelObject] = []
+    for raw in selected_objects:
+        obj = wrap_model_object(raw)
+        if isinstance(obj, supported):
+            wrapped.append(obj)
+        else:
+            skipped_objects.append({"guid": raw.Identifier.GUID.ToString(), "type": type(raw).__name__})
+    return wrapped
+
+
 def _validate_at_least_two_selected(count: int) -> None:
+    """
+    Check that at least two elements are selected.
+
+    Args:
+        count: Selected element count
+
+    Raises:
+        ValueError: If fewer than two are selected
+    """
     if count == 0:
         raise ValueError("No elements selected. Please select at least two elements.")
     if count == 1:
@@ -181,14 +270,77 @@ def set_elements_properties(
     assembly_start_number: Annotated[int | None, Field(description="Assembly start number")] = None,
     phase: Annotated[int | None, Field(description="Phase number (1, 2, 3, etc.)")] = None,
     user_properties: Annotated[dict[str, Any], Field(description="Dictionary of user-defined attribute names and values")] = {},
+    bolt_standard: Annotated[str | None, Field(description="Bolts only: bolt standard from the bolt catalog (e.g. '7990')")] = None,
+    bolt_size: Annotated[float | None, Field(description="Bolts only: bolt diameter in mm, must exist for the bolt standard in the catalog")] = None,
+    bolt_cut_length: Annotated[float | None, Field(description="Bolts only: cut length in mm, how far the bolt reaches to find the parts it connects", ge=0)] = None,
+    bolt_extra_length: Annotated[float | None, Field(description="Bolts only: extra length in mm added to the calculated bolt length", ge=0)] = None,
+    bolt_tolerance: Annotated[float | None, Field(description="Bolts only: hole tolerance in mm", ge=0)] = None,
+    bolt_type: Annotated[Literal["site", "workshop"] | None, Field(description="Bolts only: where the bolts are fitted")] = None,
+    weld_type_above: Annotated[str | None, Field(description="Welds only: weld type above the line, as `get_elements_properties` reports it (e.g. 'fillet', 'none')")] = None,
+    weld_type_below: Annotated[str | None, Field(description="Welds only: weld type below the line (e.g. 'fillet', 'none')")] = None,
+    weld_prefix_above: Annotated[str | None, Field(description="Welds only: size prefix above the line (e.g. 'a' for throat thickness)")] = None,
+    weld_prefix_below: Annotated[str | None, Field(description="Welds only: size prefix below the line")] = None,
+    weld_size_above: Annotated[float | None, Field(description="Welds only: weld size above the line in mm", ge=0)] = None,
+    weld_size_below: Annotated[float | None, Field(description="Welds only: weld size below the line in mm", ge=0)] = None,
+    weld_length_above: Annotated[float | None, Field(description="Welds only: weld length above the line in mm, 0 for the full length", ge=0)] = None,
+    weld_length_below: Annotated[float | None, Field(description="Welds only: weld length below the line in mm, 0 for the full length", ge=0)] = None,
+    weld_edge_around: Annotated[Literal["edge", "around"] | None, Field(description="Welds only: 'around' for a weld all around the connected part")] = None,
+    weld_workshop_site: Annotated[Literal["workshop", "site"] | None, Field(description="Welds only: where the weld is made")] = None,
 ) -> ToolResult:
     """
-    Sets properties and user-defined attributes (UDAs) on selected Tekla elements (assemblies or parts).
+    Sets properties and user-defined attributes (UDAs) on selected Tekla elements (assemblies, parts, bolts or welds).
 
     Assemblies do not have `profile`, `material`, `finish`, `tekla_class`, `part_prefix`, `part_start_number`.
     These properties will only affect parts, not assemblies.
+    Bolt groups accept only the `bolt_*` properties, `phase` and `user_properties`. The bolt length itself is
+    calculated by Tekla from the connected parts, so change it with `bolt_extra_length`. The standard and size
+    are checked against the bolt catalog, because Tekla silently accepts combinations that do not exist.
+    Welds accept only the `weld_*` properties, `phase` and `user_properties`. Use the same names and values
+    `get_elements_properties` returns for welds.
+    A given property that does not apply to a selected object type is left out for that type and listed in
+    `ignored_parameters` with the types it was ignored for.
     """
     selected_objects = TeklaModel().get_selected_objects()
+    bolt_values_given = any(v is not None for v in (bolt_standard, bolt_size))
+    # Read once per call, only when a catalog check is needed
+    bolt_catalog = get_all_bolt_items() if bolt_values_given else []
+    warnings: list[str] = []
+    if bolt_values_given and not bolt_catalog:
+        logger.warning("set_elements_properties: bolt catalog unavailable, bolt standard/size are not validated")
+        warnings.append("The bolt catalog could not be read, so `bolt_standard` and `bolt_size` were set without checking them")
+    given_parameters = {
+        key
+        for key, value in {
+            "name": name,
+            "profile": profile,
+            "material": material,
+            "tekla_class": tekla_class,
+            "finish": finish,
+            "part_prefix": part_prefix,
+            "part_start_number": part_start_number,
+            "assembly_prefix": assembly_prefix,
+            "assembly_start_number": assembly_start_number,
+            "bolt_standard": bolt_standard,
+            "bolt_size": bolt_size,
+            "bolt_cut_length": bolt_cut_length,
+            "bolt_extra_length": bolt_extra_length,
+            "bolt_tolerance": bolt_tolerance,
+            "bolt_type": bolt_type,
+            "weld_type_above": weld_type_above,
+            "weld_type_below": weld_type_below,
+            "weld_prefix_above": weld_prefix_above,
+            "weld_prefix_below": weld_prefix_below,
+            "weld_size_above": weld_size_above,
+            "weld_size_below": weld_size_below,
+            "weld_length_above": weld_length_above,
+            "weld_length_below": weld_length_below,
+            "weld_edge_around": weld_edge_around,
+            "weld_workshop_site": weld_workshop_site,
+        }.items()
+        if value is not None
+    }
+    # Selected object types each given parameter does not apply to, e.g. `profile` for a weld
+    ignored_parameters: dict[str, set[str]] = {}
 
     total_changes: dict[str, int] = {
         "name": 0,
@@ -202,21 +354,63 @@ def set_elements_properties(
         "assembly_start_number": 0,
         "phase": 0,
         "udas": 0,
+        "bolt_standard": 0,
+        "bolt_size": 0,
+        "bolt_cut_length": 0,
+        "bolt_extra_length": 0,
+        "bolt_tolerance": 0,
+        "bolt_type": 0,
+        "weld_type_above": 0,
+        "weld_type_below": 0,
+        "weld_prefix_above": 0,
+        "weld_prefix_below": 0,
+        "weld_size_above": 0,
+        "weld_size_below": 0,
+        "weld_length_above": 0,
+        "weld_length_below": 0,
+        "weld_edge_around": 0,
+        "weld_workshop_site": 0,
     }
     processed_count = 0
     modified_count = 0
     property_errors: list[dict] = []
     skipped_objects: list[dict[str, str]] = []
 
-    for selected_object in wrap_model_objects(selected_objects):
-        if not isinstance(selected_object, (TeklaAssembly, TeklaPart)):
-            logger.warning("set_elements_properties: Unsupported object type: %s", type(selected_object).__name__)
-            skipped_objects.append({"guid": selected_object.guid, "type": type(selected_object).__name__})
-            continue
-
+    # Objects with no wrapper (e.g. components) are skipped and reported too, not dropped
+    for selected_object in _wrap_or_skip(selected_objects, (TeklaAssembly, TeklaPart, TeklaBoltGroup, TeklaWeld), skipped_objects):
         processed_count += 1
+        type_label, applicable = next((label, params) for cls, label, params in _SETTABLE_PARAMETERS if isinstance(selected_object, cls))
+        for parameter in given_parameters - applicable:
+            ignored_parameters.setdefault(parameter, set()).add(type_label)
         try:
-            if isinstance(selected_object, TeklaAssembly):
+            if isinstance(selected_object, TeklaBoltGroup):
+                changes = selected_object.set_properties(
+                    bolt_standard=bolt_standard,
+                    bolt_size=bolt_size,
+                    bolt_cut_length=bolt_cut_length,
+                    bolt_extra_length=bolt_extra_length,
+                    bolt_tolerance=bolt_tolerance,
+                    bolt_type=bolt_type,
+                    phase=phase,
+                    user_properties=user_properties,
+                    bolt_catalog=bolt_catalog,
+                )
+            elif isinstance(selected_object, TeklaWeld):
+                changes = selected_object.set_properties(
+                    weld_type_above=weld_type_above,
+                    weld_type_below=weld_type_below,
+                    weld_prefix_above=weld_prefix_above,
+                    weld_prefix_below=weld_prefix_below,
+                    weld_size_above=weld_size_above,
+                    weld_size_below=weld_size_below,
+                    weld_length_above=weld_length_above,
+                    weld_length_below=weld_length_below,
+                    weld_edge_around=weld_edge_around,
+                    weld_workshop_site=weld_workshop_site,
+                    phase=phase,
+                    user_properties=user_properties,
+                )
+            elif isinstance(selected_object, TeklaAssembly):
                 changes = selected_object.set_properties(
                     name=name,
                     assembly_prefix=assembly_prefix,
@@ -270,6 +464,9 @@ def set_elements_properties(
     elif property_errors:
         status = "error"
         message = f"No elements were modified, {len(property_errors)} elements reported errors"
+    elif ignored_parameters:
+        status = "warning"
+        message = "No elements were modified. The given parameters do not apply to the selected object types, see `ignored_parameters`"
     else:
         status = "warning"
         message = "No elements were modified"
@@ -285,6 +482,10 @@ def set_elements_properties(
         "property_errors": property_errors,
         "skipped_objects": skipped_objects,
     }
+    if ignored_parameters:
+        result["ignored_parameters"] = {parameter: sorted(types) for parameter, types in sorted(ignored_parameters.items())}
+    if warnings:
+        result["warnings"] = warnings
     if commit_success is not None:
         result["commit_success"] = commit_success
     return ToolResult(structured_content=result)
@@ -300,19 +501,33 @@ def get_elements_properties(
     ] = "flat",
 ) -> ToolResult:
     """
-    Retrieve properties for selected Tekla model objects - parts, assemblies, reinforcement or IFC reference objects.
+    Retrieve properties for selected Tekla model objects - parts, assemblies, reinforcement, bolt groups, welds or IFC reference objects.
 
     ## MODES (select via `mode`)
 
     ### `mode="flat"` (default)
     Returns key element properties with UDAs, grouped by type.
     Optionally request extra columns via `report_props_definitions`.
-    - Extract properties not in default columns; split multi-property phrases into separate items.
+    - Extract properties not in default columns. Split multi-property phrases into separate items.
     - Example: ["gross weight", "assembly top and bottom level", "length"] → ["gross weight", "assembly top level", "assembly bottom level", "length"]
+
+    Bolt groups are returned in `bolts` with `bolt_standard`, `bolt_size`, `bolt_type`, `bolt_cut_length`,
+    `bolt_extra_length` and `bolt_tolerance`, the same names `set_elements_properties` accepts. They also report
+    the read only `bolt_length` calculated by Tekla, `bolt_count`, `has_bolt` (False for a group of holes only)
+    and `connected_parts`.
+
+    Welds are returned in `welds` with, for each side of the weld line, `weld_type_above`/`weld_type_below`
+    (e.g. 'fillet', 'none'), `weld_prefix_above`/`weld_prefix_below`, `weld_size_above`/`weld_size_below` and
+    `weld_length_above`/`weld_length_below` (0 means the full length). They also report `weld_edge_around`
+    ('edge' or 'around') and `weld_workshop_site` ('workshop' or 'site').
+    IFC reference objects are returned in `reference_objects`. Other selected objects, such as cut parts or
+    reference models, are listed in `skipped_objects`.
 
     ### `mode="snapshot"`
     Returns full element snapshots for convention and QA checks, including basic element properties, UDAs, cutparts, welds and reinforcement.
-    Directly selected reinforcement objects are returned in a dedicated `reinforcements` list.
+    Directly selected reinforcement objects are returned in a dedicated `reinforcements` list, bolt groups in `bolts`
+    and welds in `welds` with the same fields as in `flat` mode. Other selected objects, such as cut parts or IFC
+    reference objects, are listed in `skipped_objects`.
 
     ### `mode="compact"`
     Returns one row per selected element in `elements` with its GUID, type, name, position, profile, material
@@ -321,7 +536,8 @@ def get_elements_properties(
     beam reports 'Beam', so use name and material to tell what an element is.
     Fields that do not apply to the type are null. Assemblies report the profile and material of their main part.
     Reinforcement reports its grade as material and its bar size as size. Bolt groups report their bolt standard
-    as material and their diameter as size. Cut parts report the name, profile and material of the cutting part.
+    as material and their diameter as size. Welds report their weld type (e.g. 'fillet') as name and their size
+    as size, from the side above the line unless only the side below is welded. Cut parts report the name, profile and material of the cutting part.
     IFC reference objects also report `ifc_guid`, while `guid` stays the Tekla GUID.
     A field that fails to read is null and listed in `errors`. Selected objects of unsupported types are listed
     in `skipped_objects`. The returned GUIDs feed straight into `select_elements_by_guid` and other
@@ -353,9 +569,12 @@ def _get_snapshot_properties(selected_objects: Any) -> dict[str, Any]:
     parts: list[dict[str, Any]] = []
     assemblies: list[dict[str, Any]] = []
     reinforcements: list[dict[str, Any]] = []
+    bolts: list[dict[str, Any]] = []
+    welds: list[dict[str, Any]] = []
     errors: list[dict[str, Any]] = []
+    skipped_objects: list[dict[str, str]] = []
 
-    for obj in wrap_model_objects(selected_objects):
+    for obj in _wrap_or_skip(selected_objects, (TeklaPart, TeklaAssembly, TeklaReinforcement, TeklaBoltGroup, TeklaWeld), skipped_objects):
         try:
             if isinstance(obj, TeklaPart):
                 parts.append(obj.to_snapshot().model_dump())
@@ -366,12 +585,26 @@ def _get_snapshot_properties(selected_objects: Any) -> dict[str, Any]:
             elif isinstance(obj, TeklaReinforcement):
                 reinforcements.append(obj.to_snapshot().model_dump())
                 processed_count += 1
+            elif isinstance(obj, TeklaBoltGroup):
+                # A bolt group has no cuts, welds or reinforcement, so its full state is its properties
+                bolts.append(obj.get_properties())
+                processed_count += 1
+            elif isinstance(obj, TeklaWeld):
+                welds.append(obj.get_properties())
+                processed_count += 1
         except Exception as e:
             logger.exception("Failed to build snapshot for %s: %s", obj.guid, str(e))
             errors.append({"guid": obj.guid, "error": str(e)})
 
-    total = len(parts) + len(assemblies) + len(reinforcements)
-    logger.info("Snapshot mode: built snapshots for %d parts, %d assemblies, %d reinforcements", len(parts), len(assemblies), len(reinforcements))
+    total = len(parts) + len(assemblies) + len(reinforcements) + len(bolts) + len(welds)
+    logger.info(
+        "Snapshot mode: built snapshots for %d parts, %d assemblies, %d reinforcements, %d bolt groups, %d welds",
+        len(parts),
+        len(assemblies),
+        len(reinforcements),
+        len(bolts),
+        len(welds),
+    )
     return {
         "status": "success" if total > 0 else "warning",
         "selected_count": selected_objects.GetSize(),
@@ -379,7 +612,10 @@ def _get_snapshot_properties(selected_objects: Any) -> dict[str, Any]:
         "parts": parts,
         "assemblies": assemblies,
         "reinforcements": reinforcements,
+        "bolts": bolts,
+        "welds": welds,
         "errors": errors,
+        "skipped_objects": skipped_objects,
     }
 
 
@@ -412,9 +648,13 @@ def _get_flat_properties(selected_objects: Any, report_props_definitions: list[s
     flat_assemblies: list[dict[str, Any]] = []
     flat_parts: list[dict[str, Any]] = []
     flat_reinforcements: list[dict[str, Any]] = []
+    flat_bolts: list[dict[str, Any]] = []
+    flat_welds: list[dict[str, Any]] = []
     reference_objects: list[dict[str, Any]] = []
+    skipped_objects: list[dict[str, str]] = []
+    flat_types = (TeklaReferenceModelObject, TeklaAssembly, TeklaPart, TeklaReinforcement, TeklaBoltGroup, TeklaWeld)
 
-    for selected_object in wrap_model_objects(selected_objects):
+    for selected_object in _wrap_or_skip(selected_objects, flat_types, skipped_objects):
         try:
             props = selected_object.get_properties(resolved_props if resolved_props else None)
         except Exception as e:
@@ -443,9 +683,15 @@ def _get_flat_properties(selected_objects: Any, report_props_definitions: list[s
         elif isinstance(selected_object, TeklaReinforcement):
             flat_reinforcements.append(props)
             processed_count += 1
+        elif isinstance(selected_object, TeklaBoltGroup):
+            flat_bolts.append(props)
+            processed_count += 1
+        elif isinstance(selected_object, TeklaWeld):
+            flat_welds.append(props)
+            processed_count += 1
 
     logger.info("Retrieved properties for %s elements", processed_count)
-    status = "success" if flat_assemblies or flat_parts or flat_reinforcements or reference_objects else "error"
+    status = "success" if flat_assemblies or flat_parts or flat_reinforcements or flat_bolts or flat_welds or reference_objects else "error"
     if status == "success" and (resolution_errors or extraction_errors):
         status = "partial"
     if extraction_errors:
@@ -458,9 +704,12 @@ def _get_flat_properties(selected_objects: Any, report_props_definitions: list[s
         "assemblies": flat_assemblies,
         "parts": flat_parts,
         "reinforcements": flat_reinforcements,
+        "bolts": flat_bolts,
+        "welds": flat_welds,
         "reference_objects": reference_objects,
         "resolution_errors": resolution_errors,
         "extraction_errors": extraction_errors,
+        "skipped_objects": skipped_objects,
     }
 
 
@@ -481,6 +730,8 @@ def get_elements_cut_parts(
     `cutting_parts` lists each cutting part once with the GUIDs of all parts it cuts.
     To move or delete openings, act on `cutting_parts`, not on every cut entry, or a shared cutter is changed more than once.
 
+    A part or cut that cannot be read is listed in `extraction_errors` instead of failing the call.
+
     Coordinates of fitting and cut plane planes and of edge chamfer ends are in the current work plane.
     """
     selected_objects = TeklaModel().get_selected_objects()
@@ -494,60 +745,71 @@ def get_elements_cut_parts(
     total_edge_chamfers = 0
 
     parts, skipped_objects = expand_to_parts(list(wrap_model_objects(selected_objects)), include_embeds)
+    # Parts or cuts that could not be read, reported instead of failing the whole call
+    extraction_errors: list[dict[str, str]] = []
     for part in parts:
         cuts: list[dict[str, Any]] = []
-        for boolean in iterate_boolean_parts(part.model_object, (BooleanPart, Fitting, CutPlane, EdgeChamfer)):
-            if isinstance(boolean, BooleanPart):
-                if boolean.Type != BooleanPart.BooleanTypeEnum.BOOLEAN_CUT:
-                    continue
-                cutting_part = wrap_model_object(boolean.OperativePart)
-                if cutting_part is None:
-                    logger.warning("get_elements_cut_parts: could not wrap OperativePart for boolean on %s, skipping", part.guid)
-                    continue
-                cutting_profile = cutting_part.profile if isinstance(cutting_part, TeklaPart) else "N/A"
-                cuts.append(
-                    {
-                        "type": "BOOLEAN_CUT",
-                        "guid": boolean.Identifier.GUID.ToString(),
-                        "cutting_part_guid": cutting_part.guid,
-                        "cutting_profile": cutting_profile,
-                    }
-                )
-                cutter = cutting_parts.setdefault(cutting_part.guid, {"guid": cutting_part.guid, "profile": cutting_profile, "cut_part_guids": []})
-                if part.guid not in cutter["cut_part_guids"]:
-                    cutter["cut_part_guids"].append(part.guid)
-                total_cut_parts += 1
-            elif isinstance(boolean, Fitting):
-                cuts.append({"type": "FITTING", "guid": boolean.Identifier.GUID.ToString(), "plane": _plane_to_dict(boolean.Plane)})
-                total_fittings += 1
-            elif isinstance(boolean, CutPlane):
-                cuts.append({"type": "CUT_PLANE", "guid": boolean.Identifier.GUID.ToString(), "plane": _plane_to_dict(boolean.Plane)})
-                total_cut_planes += 1
-            elif isinstance(boolean, EdgeChamfer):
-                chamfer = boolean.Chamfer
-                cuts.append(
-                    {
-                        "type": "EDGE_CHAMFER",
-                        "guid": boolean.Identifier.GUID.ToString(),
-                        "first_end": {"x": boolean.FirstEnd.X, "y": boolean.FirstEnd.Y, "z": boolean.FirstEnd.Z},
-                        "second_end": {"x": boolean.SecondEnd.X, "y": boolean.SecondEnd.Y, "z": boolean.SecondEnd.Z},
-                        "chamfer": {"type": str(chamfer.Type), "x": chamfer.X, "y": chamfer.Y},
-                    }
-                )
-                total_edge_chamfers += 1
+        try:
+            booleans = iterate_boolean_parts(part.model_object, (BooleanPart, Fitting, CutPlane, EdgeChamfer))
+        except Exception as e:
+            logger.exception("get_elements_cut_parts: could not list the cuts of %s: %s", part.guid, str(e))
+            extraction_errors.append({"part_guid": part.guid, "error": f"Could not list the cuts: {e}"})
+            continue
+        for boolean in booleans:
+            try:
+                if isinstance(boolean, BooleanPart):
+                    if boolean.Type != BooleanPart.BooleanTypeEnum.BOOLEAN_CUT:
+                        continue
+                    cutting_part = wrap_model_object(boolean.OperativePart)
+                    if cutting_part is None:
+                        logger.warning("get_elements_cut_parts: could not wrap OperativePart for boolean on %s, skipping", part.guid)
+                        continue
+                    cutting_profile = cutting_part.profile if isinstance(cutting_part, TeklaPart) else "N/A"
+                    cuts.append(
+                        {
+                            "type": "BOOLEAN_CUT",
+                            "guid": boolean.Identifier.GUID.ToString(),
+                            "cutting_part_guid": cutting_part.guid,
+                            "cutting_profile": cutting_profile,
+                        }
+                    )
+                    cutter = cutting_parts.setdefault(cutting_part.guid, {"guid": cutting_part.guid, "profile": cutting_profile, "cut_part_guids": []})
+                    if part.guid not in cutter["cut_part_guids"]:
+                        cutter["cut_part_guids"].append(part.guid)
+                    total_cut_parts += 1
+                elif isinstance(boolean, Fitting):
+                    cuts.append({"type": "FITTING", "guid": boolean.Identifier.GUID.ToString(), "plane": _plane_to_dict(boolean.Plane)})
+                    total_fittings += 1
+                elif isinstance(boolean, CutPlane):
+                    cuts.append({"type": "CUT_PLANE", "guid": boolean.Identifier.GUID.ToString(), "plane": _plane_to_dict(boolean.Plane)})
+                    total_cut_planes += 1
+                elif isinstance(boolean, EdgeChamfer):
+                    chamfer = boolean.Chamfer
+                    cuts.append(
+                        {
+                            "type": "EDGE_CHAMFER",
+                            "guid": boolean.Identifier.GUID.ToString(),
+                            "first_end": {"x": boolean.FirstEnd.X, "y": boolean.FirstEnd.Y, "z": boolean.FirstEnd.Z},
+                            "second_end": {"x": boolean.SecondEnd.X, "y": boolean.SecondEnd.Y, "z": boolean.SecondEnd.Z},
+                            "chamfer": {"type": str(chamfer.Type), "x": chamfer.X, "y": chamfer.Y},
+                        }
+                    )
+                    total_edge_chamfers += 1
+            except Exception as e:
+                # One cut that cannot be read must not drop the other cuts or abort the call
+                logger.exception("get_elements_cut_parts: could not read a cut of %s: %s", part.guid, str(e))
+                extraction_errors.append({"part_guid": part.guid, "error": f"Could not read a cut: {e}"})
 
         if cuts:
-            parts_with_cuts.append(
-                {
-                    "part_guid": part.guid,
-                    "name": part.name,
-                    "position": part.position,
-                    "profile": part.profile,
-                    "material": part.material,
-                    "cut_count": len(cuts),
-                    "cuts": cuts,
-                }
-            )
+            entry: dict[str, Any] = {"part_guid": part.guid}
+            # A field that cannot be read is left empty, the part's cuts are still reported
+            for key in ("name", "position", "profile", "material"):
+                try:
+                    entry[key] = getattr(part, key)
+                except Exception as e:
+                    entry[key] = None
+                    extraction_errors.append({"part_guid": part.guid, "error": f"Could not read '{key}': {e}"})
+            parts_with_cuts.append({**entry, "cut_count": len(cuts), "cuts": cuts})
 
         processed_count += 1
 
@@ -560,8 +822,12 @@ def get_elements_cut_parts(
         total_edge_chamfers,
         len(parts_with_cuts),
     )
+    if extraction_errors:
+        status = "partial"
+    else:
+        status = "success" if parts_with_cuts else "warning"
     result: dict[str, Any] = {
-        "status": "success" if parts_with_cuts else "warning",
+        "status": status,
         "selected_count": selected_objects.GetSize(),
         "processed_count": processed_count,
         "total_cut_parts_count": total_cut_parts,
@@ -571,6 +837,7 @@ def get_elements_cut_parts(
         "cutting_parts": list(cutting_parts.values()),
         "parts_with_cuts": parts_with_cuts,
         "skipped_objects": skipped_objects,
+        "extraction_errors": extraction_errors,
     }
     if not parts:
         result["message"] = "The selection contains no parts. Select parts or assemblies, reinforcement and cut parts are not checked."
@@ -624,6 +891,15 @@ def compare_elements(
     # Enforce type homogeneity - mixing Part snapshots with Reinforcement snapshots
     # produces meaningless diffs (completely different diff-view schemas).
     def _comparison_category(obj: TeklaModelObject) -> str:
+        """
+        Return the comparison category of an object.
+
+        Args:
+            obj: Wrapped model object
+
+        Returns:
+            'reinforcement', 'assembly' or 'part'
+        """
         if isinstance(obj, TeklaReinforcement):
             return "reinforcement"
         if isinstance(obj, TeklaAssembly):
@@ -641,6 +917,15 @@ def compare_elements(
     IGNORED_KEYS = {"id", "guid"}
 
     def _canonical(value: Any) -> Any:
+        """
+        Return a hashable form of a value without ignored keys.
+
+        Args:
+            value: Snapshot value
+
+        Returns:
+            Hashable value
+        """
         if isinstance(value, dict):
             return tuple((k, _canonical(v)) for k, v in sorted(value.items()) if k.lower() not in IGNORED_KEYS)
         if isinstance(value, list):
@@ -648,6 +933,15 @@ def compare_elements(
         return value
 
     def _strip_ignored(value: Any) -> Any:
+        """
+        Remove ignored keys from a value recursively.
+
+        Args:
+            value: Snapshot value
+
+        Returns:
+            Value without ignored keys
+        """
         if isinstance(value, dict):
             return {k: _strip_ignored(v) for k, v in value.items() if k.lower() not in IGNORED_KEYS}
         if isinstance(value, list):
@@ -658,7 +952,11 @@ def compare_elements(
         """
         Recursively compute a diff across N per-element values, stripping identical sub-values.
 
-        Returns None when all values are identical.
+        Args:
+            values: Per-element values
+
+        Returns:
+            Diff, or None when all values are identical
         """
         if len({_canonical(v) for v in values}) == 1:
             return None  # all identical - strip entirely
@@ -704,7 +1002,15 @@ def compare_elements(
         return values  # primitives or mismatched shapes - show raw values per element
 
     def _compute_multi_diff(snap_views: list[dict]) -> dict[str, Any] | None:
-        """Top-level diff: for each field that differs across any element, recurse into it."""
+        """
+        Top-level diff: for each field that differs across any element, recurse into it.
+
+        Args:
+            snap_views: Per-element snapshot views
+
+        Returns:
+            Diff by field or None
+        """
         all_keys: set[str] = set()
         for snap in snap_views:
             all_keys.update(snap.keys())
@@ -766,7 +1072,7 @@ def clear_elements_udas(
     uda_names: Annotated[list[str], Field(description="List of specific UDA names to clear")] = [],
 ) -> ToolResult:
     """
-    Clears user-defined attributes (UDAs) from selected Tekla parts and assemblies.
+    Clears user-defined attributes (UDAs) from selected Tekla objects: parts, assemblies, reinforcement, bolt groups, welds and IFC reference objects.
 
     If the list of specific UDA names is not provided, clears all UDAs.
 
@@ -780,11 +1086,11 @@ def clear_elements_udas(
     selected_objects = TeklaModel().get_selected_objects()
 
     cleared_udas = 0
-    modified_parts = 0
-    modified_assemblies = 0
+    # Modified objects per type, e.g. {'parts': 2, 'bolts': 1}
+    modified_counts: Counter[str] = Counter()
     errors: list[dict[str, Any]] = []
-
-    for selected_object in wrap_model_objects(selected_objects):
+    skipped_objects: list[dict[str, str]] = []
+    for selected_object in _wrap_or_skip(selected_objects, tuple(_UDA_TYPE_KEYS), skipped_objects):
         elem_errors: list[str] = []
         try:
             user_props = selected_object.get_all_user_properties()
@@ -809,10 +1115,7 @@ def clear_elements_udas(
             if elem_cleared:
                 if selected_object.modify():
                     cleared_udas += elem_cleared
-                    if isinstance(selected_object, TeklaPart):
-                        modified_parts += 1
-                    elif isinstance(selected_object, TeklaAssembly):
-                        modified_assemblies += 1
+                    modified_counts[next(key for cls, key in _UDA_TYPE_KEYS.items() if isinstance(selected_object, cls))] += 1
                 else:
                     elem_errors.append("Modify() failed")
         except Exception as e:
@@ -836,14 +1139,14 @@ def clear_elements_udas(
         status = "error"
     else:
         status = "warning"
-    logger.info("Cleared %s UDAs from %s parts and %s assemblies, %d elements with errors", cleared_udas, modified_parts, modified_assemblies, len(errors))
+    logger.info("Cleared %s UDAs from %s, %d elements with errors", cleared_udas, dict(modified_counts), len(errors))
     result: dict = {
         "status": status,
         "selected_count": selected_objects.GetSize(),
         "cleared_udas_count": cleared_udas,
-        "modified_parts_count": modified_parts,
-        "modified_assemblies_count": modified_assemblies,
+        "modified_counts": dict(modified_counts),
         "errors": errors,
+        "skipped_objects": skipped_objects,
     }
     if commit_success is not None:
         result["commit_success"] = commit_success
@@ -1078,7 +1381,16 @@ def copy_properties_from_ifc(
         if tekla_guid not in matched_tekla_guids:
             unmatched.append({"tekla_object": tekla_guid, "reason": "No matching IFC reference found"})
 
-    if matches_made == 0:
+    # Commit like the other property tools do after changing UDAs
+    commit_success: bool | None = None
+    if properties_copied:
+        commit_success = TeklaModel().commit_changes()
+        if not commit_success:
+            logger.error("commit_changes() failed after copying %d properties from IFC", properties_copied)
+
+    if commit_success is False:
+        status = "error"
+    elif matches_made == 0:
         logger.error("copy_properties_from_ifc failed: No matches made between IFC and Tekla elements")
         status = "error"
     elif errors:
@@ -1089,15 +1401,16 @@ def copy_properties_from_ifc(
         status = "success"
 
     logger.info("IFC copy complete: %d matches, %d properties copied, %d errors, %d unmatched", matches_made, properties_copied, len(errors), len(unmatched))
-    return ToolResult(
-        structured_content={
-            "status": status,
-            "ifc_sources": len(ifc_sources),
-            "tekla_targets": len(tekla_targets),
-            "matches_made": matches_made,
-            "properties_copied": properties_copied,
-            "errors": errors,
-            "unmatched": unmatched,
-            "skipped_objects": skipped_objects,
-        }
-    )
+    result: dict[str, Any] = {
+        "status": status,
+        "ifc_sources": len(ifc_sources),
+        "tekla_targets": len(tekla_targets),
+        "matches_made": matches_made,
+        "properties_copied": properties_copied,
+        "errors": errors,
+        "unmatched": unmatched,
+        "skipped_objects": skipped_objects,
+    }
+    if commit_success is not None:
+        result["commit_success"] = commit_success
+    return ToolResult(structured_content=result)

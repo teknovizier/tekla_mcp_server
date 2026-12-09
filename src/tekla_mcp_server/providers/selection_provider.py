@@ -4,291 +4,239 @@ Selection tools provider for Tekla MCP server.
 Uses LocalProvider for modular organization and callable decorator pattern.
 """
 
-from typing import Annotated, Any
+import os
+from pathlib import Path
+from typing import Annotated, Literal
 
 from fastmcp.server.providers import LocalProvider
 from fastmcp.tools import ToolResult
-from pydantic import Field
+from pydantic import Field, TypeAdapter
 
 from tekla_mcp_server.config import get_config
+from tekla_mcp_server.filter_fields import FILTER_FILE_EXTENSIONS, normalize_filter_name
 from tekla_mcp_server.init import logger
-from tekla_mcp_server.models import (
-    ElementType,
-    SelectionMode,
-    StringFilterOption,
-    NumericFilterOption,
-)
+from tekla_mcp_server.models import FilterCondition, FilterGroup, FilterNode, SelectionMode, element_type_name
 from tekla_mcp_server.utils import mcp_handler
 from tekla_mcp_server.tekla.wrappers.model import TeklaModel
-from tekla_mcp_server.tekla.wrappers.model_object import wrap_model_objects
-from tekla_mcp_server.tekla.filter_builder import add_filter, build_filter_group, to_filter_option
-from tekla_mcp_server.tekla.loader import (
-    ArrayList,
-    BinaryFilterExpression,
-    BinaryFilterExpressionCollection,
-    BinaryFilterExpressionItem,
-    BinaryFilterOperatorType,
-    NumericConstantFilterExpression,
-    NumericOperatorType,
-    ObjectFilterExpressions,
-    PartFilterExpressions,
-    TeklaStructuresDatabaseTypeEnum,
-    TemplateFilterExpressions,
-)
-from tekla_mcp_server.tekla.template_attrs_parser import TemplateAttributeParser
-
-
-# Define expression maps
-STANDARD_STRING_EXPRESSION_MAP = {
-    "name": PartFilterExpressions.Name(),
-    "profile": PartFilterExpressions.Profile(),
-    "material": PartFilterExpressions.Material(),
-    "finish": PartFilterExpressions.Finish(),
-    "phase": TemplateFilterExpressions.CustomString("ASSEMBLY.PHASE"),
-    "part_prefix": PartFilterExpressions.Prefix(),
-    "assembly_prefix": TemplateFilterExpressions.CustomString("ASSEMBLY_PREFIX"),
-}
-
-STANDARD_NUMERIC_EXPRESSION_MAP = {
-    "part_start_number": PartFilterExpressions.StartNumber(),
-    "assembly_start_number": TemplateFilterExpressions.CustomNumber("ASSEMBLY_START_NUMBER"),
-}
+from tekla_mcp_server.tekla.wrappers.model_object import TeklaModelObject, wrap_model_objects
+from tekla_mcp_server.tekla.filter_builder import build_filter_expression
+from tekla_mcp_server.tekla.loader import ArrayList, Filter, FilterExpressionFileType
+from tekla_mcp_server.tekla.utils import refresh_attribute_files
 
 
 selection_provider = LocalProvider()
+
+# Element type material group whose classes are rebar classes, not part classes
+REINFORCEMENT_MATERIAL = "MATERIAL_REINFORCEMENT"
+
+# Prefix of the file `create_filter` writes before moving it into place
+TEMPORARY_FILTER_PREFIX = "~mcp_tmp_"
+
+_FILTER_ADAPTER: TypeAdapter[FilterNode] = TypeAdapter(FilterNode)
+
+
+def _resolve_element_type_classes(element_type: str) -> list[int]:
+    """
+    Resolve an element type to its Tekla class numbers from `element_types.json`.
+
+    Args:
+        element_type: Name or key from `tekla://element_types`, e.g. 'Wall' or 'CONCRETE_WALL', in any case
+
+    Returns:
+        Tekla class numbers of the element type, empty when none is configured
+
+    Raises:
+        ValueError: If `element_type` is not a configured element type
+    """
+    text = element_type.strip()
+    wanted = text.upper().replace(" ", "_")
+    # Reinforcement classes are rebar classes that reuse part class numbers, e.g. 13 is a mesh and a concrete column
+    part_types = {material: types for material, types in get_config().element_types.items() if material != REINFORCEMENT_MATERIAL}
+    for material, material_types in get_config().element_types.items():
+        for type_key, config in material_types.items():
+            if wanted in (type_key.upper(), element_type_name(type_key).upper().replace(" ", "_")):
+                if material == REINFORCEMENT_MATERIAL:
+                    raise ValueError(f"'{text}' is a reinforcement type, not a part type. Use 'rebar.class' with object type 'rebar' instead.")
+                logger.debug("Element type '%s' is '%s' with classes %s", text, type_key, config.get("tekla_classes", []))
+                return list(config.get("tekla_classes", []))
+    names = [element_type_name(type_key) for material_types in part_types.values() for type_key in material_types]
+    raise ValueError(f"Invalid element_type '{text}'. Must be one of: {names}")
+
+
+def _expand_element_type(condition: FilterCondition) -> FilterCondition:
+    """
+    Replace a `part.element_type` condition with one condition on its class numbers.
+
+    Args:
+        condition: Condition on 'part.element_type' with 'Is Equal' or 'Is Not Equal', one type or a list
+
+    Returns:
+        'part.class' condition with the same operator and the classes of all the types as a list
+
+    Raises:
+        ValueError: If an element type is unknown or has no configured classes
+    """
+    classes: list[str | int | float] = []
+    for element_type in condition.values:
+        type_classes = _resolve_element_type_classes(str(element_type))
+        if not type_classes:
+            raise ValueError(f"Element type '{element_type}' has no Tekla classes configured.")
+        classes.extend(type_classes)
+    return FilterCondition(field="part.class", op=condition.op, value=list(dict.fromkeys(classes)))
+
+
+def _prepare_tree(node: FilterNode) -> FilterNode:
+    """
+    Expand element type conditions in a tree.
+
+    Args:
+        node: Validated filter group or condition
+
+    Returns:
+        A new tree ready for `build_filter_expression`
+    """
+    if isinstance(node, FilterGroup):
+        items = [_prepare_tree(item) for item in node.items]
+        return FilterGroup(any=items) if node.is_any else FilterGroup(all=items)
+    if node.field == "part.element_type":
+        return _expand_element_type(node)
+    return node
 
 
 @selection_provider.tool(tags={"selection"}, annotations={"readOnlyHint": True, "destructiveHint": False})
 @mcp_handler(scope="tool")
 def select_elements_by_filter(
-    element_type: Annotated[str | None, Field(description="Named element type (e.g. 'Wall', 'Steel Beam')")] = None,
-    tekla_classes: Annotated[list[int], Field(description="Tekla class numbers")] = [],
-    standard_string_filters: Annotated[dict[str, Any], Field(description="Dict of standard string properties to filter options")] = {},
-    standard_numeric_filters: Annotated[dict[str, Any], Field(description="Dict of standard numeric properties to filter options")] = {},
-    custom_string_filters: Annotated[dict[str, Any], Field(description="Dict of custom attribute names to StringFilterOption")] = {},
-    custom_numeric_filters: Annotated[dict[str, Any], Field(description="Dict of custom property names to NumericFilterOption")] = {},
-    combine_with: Annotated[str, Field(description="How to combine filter groups: 'AND' or 'OR'")] = "AND",
+    filter: Annotated[
+        FilterGroup | FilterCondition,
+        Field(description="Filter tree: a group with 'all' or 'any' (groups nest), or a single condition. Fields and object types are listed in `tekla://filters/fields`"),
+    ],
+    object_types: Annotated[list[str], Field(description="Object types to select, e.g. ['part'] or ['part', 'bolt']")] = ["part"],
 ) -> ToolResult:
     """
-    Selects elements in the Tekla model using standard properties, custom attributes and numeric ranges.
+    Selects model objects matching a filter tree.
+
+    A condition uses either `field` (e.g. 'part.profile', 'assembly.prefix', 'bolt.size') or `attribute` (a UDA
+    of `category`, or a report property such as 'MAINPART.CLASS_ATTR' with category 'template'). A list value
+    matches any of its values, or none of them for a negative operator. A condition on a category tied to one
+    object type, such as 'part' or 'bolt', is ignored for the other object types: 'all' groups skip it and
+    'any' groups do not match through it. A type that no condition applies to is rejected instead of being
+    selected whole, so list only the types the filter is about. 'object.type' conditions make groups depend on the type. Assembly conditions
+    also apply to the parts of the assembly. 'part.element_type' takes element type names such as 'Wall'
+    or their keys such as 'CONCRETE_WALL', in any case, and matches their Tekla classes. Fields with readable values (e.g. 'bolt.site_workshop': 'site' or
+    'workshop') accept only 'Is Equal' and 'Is Not Equal'. '*' and '?' in a text value are always Tekla wildcards, so 'Is Equal 400*400' also matches a profile '400*1400'. Numeric fields take numbers only, so use a list or a range instead of a wildcard.
+    Attribute names are used exactly as given and are case-sensitive, so read them first, e.g. with
+    `get_elements_properties`. Tekla allows at most 3 levels of brackets, so prefer list values over
+    'any' groups of single values.
 
     ### EXAMPLES
-    # NAME = "Wall" OR PHASE = "2"
-    {
-        "standard_string_filters": {
-            "name": {"conditions": {"match_type": "Is Equal", "value": "Wall"}},
-            "phase": {"conditions": {"match_type": "Is Equal", "value": "2"}}
-        },
-        "combine_with": "OR"
-    }
+    # Walls with a profile starting with '200'
+    {"filter": {"all": [
+        {"field": "part.element_type", "op": "Is Equal", "value": "Wall"},
+        {"field": "part.profile", "op": "Starts With", "value": "200"}
+    ]}}
 
-    # element_type = Wall AND (name = "beam" OR profile = "200*600")
-    {
-        "element_type": "Wall",
-        "standard_string_filters": {
-            "name": {"conditions": {"match_type": "Is Equal", "value": "beam"}},
-            "profile": {"conditions": {"match_type": "Is Equal", "value": "200*600"}}
-        },
-        "combine_with": "OR"
-    }
+    # Parts in phase 2 whose assembly prefix is 'SB' or whose HEIGHT report property is over 2000
+    {"filter": {"all": [
+        {"field": "part.phase", "op": "Is Equal", "value": 2},
+        {"any": [
+            {"field": "assembly.prefix", "op": "Is Equal", "value": "SB"},
+            {"attribute": "HEIGHT", "category": "template", "op": "Greater Than", "value": 2000}
+        ]}
+    ]}}
 
-    # Elements in class 1 (Wall) with name ending in "1601"
-    {
-        "tekla_classes": [1],
-        "standard_string_filters": {
-            "name": {"conditions": {"match_type": "Ends With", "value": "1601"}}
-        }
-    }
+    # Assemblies whose main part class is 18, 23 or 31 (report property)
+    {"object_types": ["assembly"], "filter":
+        {"attribute": "MAINPART.CLASS_ATTR", "category": "template", "op": "Is Equal", "value": [18, 23, 31]}}
 
-    # Elements in class 1 (Wall) with height > 2m
-    {
-        "tekla_classes": [1],
-        "custom_numeric_filters": {
-            "HEIGHT": {"conditions": {"match_type": "Greater Than", "value": 2000}}
-        }
-    }
-
-    # Combined: prefix starts with SB AND part_start_number > 50
-    {
-        "standard_string_filters": {
-            "part_prefix": {"conditions": {"match_type": "Starts With", "value": "SB"}}
-        },
-        "standard_numeric_filters": {
-            "part_start_number": {"conditions": {"match_type": "Greater Than", "value": 50}}
-        },
-        "combine_with": "AND"
-    }
-
-    At least one filter must be provided.
+    # Site bolts of diameter 16
+    {"object_types": ["bolt"], "filter": {"all": [
+        {"field": "bolt.site_workshop", "op": "Is Equal", "value": "site"},
+        {"field": "bolt.size", "op": "Is Equal", "value": 16}
+    ]}}
     """
-    # Validate combine_with and ensure at least one filter provided
-    if combine_with not in {"AND", "OR"}:
-        raise ValueError(f"Invalid combine_with '{combine_with}'. Must be 'AND' or 'OR'.")
-
-    if not any((element_type, tekla_classes, standard_string_filters, standard_numeric_filters, custom_string_filters, custom_numeric_filters)):
-        raise ValueError("At least one filter must be provided.")
-
-    if element_type:
-        try:
-            element_type_enum = ElementType(element_type.strip())
-        except Exception as e:
-            raise ValueError(f"Invalid element_type: {e}") from e
+    tree = _FILTER_ADAPTER.validate_python(filter)
+    expression = build_filter_expression(_prepare_tree(tree), object_types)
 
     model = TeklaModel()
-
-    # Base filter: always filter for parts only
-    filter_collection = BinaryFilterExpressionCollection()
-    filter_collection.Add(
-        BinaryFilterExpressionItem(
-            BinaryFilterExpression(
-                ObjectFilterExpressions.Type(),
-                NumericOperatorType.IS_EQUAL,
-                NumericConstantFilterExpression(TeklaStructuresDatabaseTypeEnum.PART),
-            )
-        )
-    )
-
-    # Derive valid keys from expression maps
-    _VALID_STRING_KEYS = frozenset(STANDARD_STRING_EXPRESSION_MAP.keys())
-    _VALID_NUMERIC_KEYS = frozenset(STANDARD_NUMERIC_EXPRESSION_MAP.keys())
-
-    # Validate input keys
-    if standard_string_filters:
-        for key in standard_string_filters:
-            if key not in _VALID_STRING_KEYS:
-                raise ValueError(f"Invalid standard_string_filters key '{key}'. Must be one of: {_VALID_STRING_KEYS}")
-
-    if standard_numeric_filters:
-        for key in standard_numeric_filters:
-            if key not in _VALID_NUMERIC_KEYS:
-                raise ValueError(f"Invalid standard_numeric_filters key '{key}'. Must be one of: {_VALID_NUMERIC_KEYS}")
-
-    filter_groups: list[BinaryFilterExpressionCollection] = []
-
-    # Resolve element_type to tekla class numbers
-    if element_type:
-        element_type_classes: list[int] = []
-        for material_types in get_config().element_types.values():
-            for type_name, config in material_types.items():
-                logger.debug("Checking element type '%s' against '%s', classes=%s", element_type_enum.name, type_name, config.get("tekla_classes", []))
-                if element_type_enum.name.replace(" ", "_").upper() in type_name.upper() or type_name.upper() in element_type_enum.name.upper():
-                    element_type_classes.extend(config.get("tekla_classes", []))
-        type_sub = BinaryFilterExpressionCollection()
-        for cls in element_type_classes:
-            add_filter(type_sub, PartFilterExpressions.Class(), cls, NumericOperatorType.IS_EQUAL, operator=BinaryFilterOperatorType.BOOLEAN_OR)
-        filter_groups.append(type_sub)
-
-    # Add explicit tekla_classes to filter
-    if tekla_classes:
-        type_sub = BinaryFilterExpressionCollection()
-        for cls in tekla_classes:
-            add_filter(type_sub, PartFilterExpressions.Class(), cls, NumericOperatorType.IS_EQUAL, operator=BinaryFilterOperatorType.BOOLEAN_OR)
-        filter_groups.append(type_sub)
-
-    # Add standard string filters (name, profile, material, finish, phase, part_prefix, assembly_prefix)
-    if standard_string_filters:
-        for key, filter_option in standard_string_filters.items():
-            expression = STANDARD_STRING_EXPRESSION_MAP[key]
-            filter_option = to_filter_option(filter_option, StringFilterOption)
-            result = build_filter_group(expression, filter_option)
-            if result is not None:
-                filter_groups.append(result)
-
-    # Add standard numeric filters (part_start_number, assembly_start_number)
-    if standard_numeric_filters:
-        for key, filter_option in standard_numeric_filters.items():
-            expression = STANDARD_NUMERIC_EXPRESSION_MAP[key]
-            filter_option = to_filter_option(filter_option, NumericFilterOption)
-            result = build_filter_group(expression, filter_option, is_numeric=True)
-            if result is not None:
-                filter_groups.append(result)
-
-    string_resolution_errors: list[dict[str, Any]] = []
-    numeric_resolution_errors: list[dict[str, Any]] = []
-    resolved_string_attrs: dict[str, str | None] = {}
-    resolved_numeric_attrs: dict[str, str | None] = {}
-
-    # Resolve custom attribute names to Tekla names, then add string filters
-    if custom_string_filters:
-        string_queries = list(custom_string_filters.keys())
-        if string_queries:
-            resolution = TemplateAttributeParser.resolve_attributes(string_queries)
-            errors = resolution.get("errors", [])
-            string_resolution_errors = errors
-            # `resolved` holds only the names that resolved, in the order their queries
-            # succeeded. Align them to the non-failed queries - a positional zip against
-            # all queries would shift names onto the wrong attributes once one query fails
-            failed_queries = {e["query"] for e in errors}
-            successful_queries = [q for q in string_queries if q not in failed_queries]
-            resolved_map = dict(zip(successful_queries, resolution["resolved"]))
-            for query in string_queries:
-                resolved_string_attrs[query] = resolved_map.get(query)
-
-        for field_name, filter_option in custom_string_filters.items():
-            resolved_name = resolved_string_attrs.get(field_name)
-            if resolved_name:
-                expression = TemplateFilterExpressions.CustomString(resolved_name)
-                filter_option = to_filter_option(filter_option, StringFilterOption)
-                result = build_filter_group(expression, filter_option)
-                if result is not None:
-                    filter_groups.append(result)
-
-    # Same for numeric filters
-    if custom_numeric_filters:
-        numeric_queries = list(custom_numeric_filters.keys())
-        if numeric_queries:
-            resolution = TemplateAttributeParser.resolve_attributes(numeric_queries)
-            errors = resolution.get("errors", [])
-            numeric_resolution_errors = errors
-            # See the string-filter block above: align resolved names to the non-failed
-            # queries so a single failed query does not shift names onto wrong attributes
-            failed_queries = {e["query"] for e in errors}
-            successful_queries = [q for q in numeric_queries if q not in failed_queries]
-            resolved_map = dict(zip(successful_queries, resolution["resolved"]))
-            for query in numeric_queries:
-                resolved_numeric_attrs[query] = resolved_map.get(query)
-
-        for field_name, filter_option in custom_numeric_filters.items():
-            resolved_name = resolved_numeric_attrs.get(field_name)
-            if resolved_name:
-                expression = TemplateFilterExpressions.CustomNumber(resolved_name)
-                filter_option = to_filter_option(filter_option, NumericFilterOption)
-                result = build_filter_group(expression, filter_option, is_numeric=True)
-                if result is not None:
-                    filter_groups.append(result)
-
-    # Drop empty groups - e.g. an element_type that matched no classes, or custom
-    # attributes that all failed to resolve. If nothing meaningful remains, refuse
-    # rather than silently selecting every part via the bare PART-type filter.
-    non_empty_groups = [fg for fg in filter_groups if fg is not None and fg.Count > 0]
-    if not non_empty_groups:
-        failed = [e.get("query") for e in (string_resolution_errors + numeric_resolution_errors)]
-        detail = f" Unresolved custom attributes: {failed}." if failed else ""
-        raise ValueError(f"No usable filter conditions were produced - nothing was selected to avoid selecting the entire model.{detail}")
-
-    # Combine all filter groups into final filter
-    if len(non_empty_groups) == 1:
-        filter_collection.Add(BinaryFilterExpressionItem(non_empty_groups[0], BinaryFilterOperatorType.BOOLEAN_AND))
-    else:
-        combined = BinaryFilterExpressionCollection()
-        group_operator = BinaryFilterOperatorType.BOOLEAN_OR if combine_with == "OR" else BinaryFilterOperatorType.BOOLEAN_AND
-        logger.debug("Combining %d filter groups with %s", len(non_empty_groups), combine_with)
-        for fg in non_empty_groups:
-            combined.Add(BinaryFilterExpressionItem(fg, group_operator))
-        filter_collection.Add(BinaryFilterExpressionItem(combined, BinaryFilterOperatorType.BOOLEAN_AND))
-
-    objects_to_select = model.get_objects_by_filter(filter_collection)
+    objects_to_select = model.get_objects_by_filter(expression)
     TeklaModel.select_objects(objects_to_select)
 
     count = objects_to_select.GetSize()
-    has_resolution_errors = bool(string_resolution_errors or numeric_resolution_errors)
-
+    logger.info("Selected %s objects by filter", count)
     return ToolResult(
         structured_content={
-            "status": "partial" if has_resolution_errors else ("success" if count else "warning"),
+            "status": "success" if count else "warning",
             "selected_count": count,
-            "string_resolution_errors": string_resolution_errors,
-            "numeric_resolution_errors": numeric_resolution_errors,
+        }
+    )
+
+
+@selection_provider.tool(tags={"selection", "filters"}, annotations={"readOnlyHint": False, "destructiveHint": True})
+@mcp_handler(scope="tool")
+def create_filter(
+    filter_name: Annotated[str, Field(description="Name of the filter file, without extension")],
+    filter_type: Annotated[Literal["selection", "view"], Field(description="'selection' writes a selection filter (.SObjGrp), 'view' a view filter (.VObjGrp)")],
+    filter: Annotated[
+        FilterGroup | FilterCondition,
+        Field(description="Filter tree, the same as for `select_elements_by_filter`. Fields and object types are listed in `tekla://filters/fields`"),
+    ],
+    object_types: Annotated[
+        list[str],
+        Field(description="Object types the filter matches, e.g. ['part'] or ['part', 'rebar', 'bolt']. A view filter shows only these types and hides all others"),
+    ],
+    overwrite: Annotated[bool, Field(description="Replace a filter of the same name and type in the model's attributes folder")] = False,
+) -> ToolResult:
+    """
+    Saves a filter as a Tekla selection filter or view filter.
+
+    An existing filter is replaced only when `overwrite` is set. A model
+    filter hides a firm or project filter of the same name. The result reports how many objects of the
+    model match now.
+    """
+    # Check the whole request before touching any file
+    stem = normalize_filter_name(filter_name, filter_type)
+    tree = _FILTER_ADAPTER.validate_python(filter)
+    expression = build_filter_expression(_prepare_tree(tree), object_types)
+
+    model = TeklaModel()
+    attributes = Path(model.model_path) / "attributes"
+    if not attributes.is_dir():
+        raise RuntimeError(f"The model has no attributes folder at '{attributes}'")
+    file_name = f"{stem}{FILTER_FILE_EXTENSIONS[filter_type]}"
+    # Windows file names ignore case, so an existing filter keeps its own spelling
+    path = next((f for f in attributes.iterdir() if f.name.lower() == file_name.lower()), attributes / file_name)
+    existed = path.exists()
+    if existed and not overwrite:
+        raise ValueError(f"A {filter_type} filter named '{path.stem}' already exists in the model. Set `overwrite` to replace it.")
+
+    # Tekla writes a temporary file first, so a failed write never damages the filter it replaces
+    file_type = FilterExpressionFileType.OBJECT_GROUP_SELECTION if filter_type == "selection" else FilterExpressionFileType.OBJECT_GROUP_VIEW
+    temporary_stem = attributes / f"{TEMPORARY_FILTER_PREFIX}{path.stem}"
+    try:
+        # Tekla appends the extension and returns the path it wrote
+        written = Path(str(Filter(expression).CreateFile(file_type, str(temporary_stem))))
+    except Exception as e:
+        raise ValueError(f"Tekla could not write the filter '{stem}': {str(e).splitlines()[0]}") from e
+    try:
+        if not written.is_file():
+            raise RuntimeError(f"Tekla did not write the filter file '{written}'")
+        os.replace(written, path)
+    finally:
+        written.unlink(missing_ok=True)
+
+    # The filter lists behind `tekla://filters/*` and `apply_view_filter` are cached
+    refresh_attribute_files()
+    matching = model.get_objects_by_filter(expression).GetSize()
+    logger.info("Created %s filter '%s' matching %d objects", filter_type, path, matching)
+    return ToolResult(
+        structured_content={
+            "status": "success",
+            "filter_name": path.stem,
+            "filter_type": filter_type,
+            "path": str(path),
+            "overwritten": existed,
+            "matching_objects": matching,
+            "note": "Tekla reads its filter lists when a dialog opens, so reopen the view properties or filter dialog to see this filter there.",
         }
     )
 
@@ -363,7 +311,15 @@ def select_related_elements(
     selected_object_types = {"Assembly": "selected_assemblies", "Main Part": "selected_main_parts", "Parts": "selected_parts"}[mode]
 
     filtered_parts = ArrayList()
-    seen_part_guids: set[str] = set()
+    # Several selected elements can share one assembly, so add each object once in every mode
+    seen_guids: set[str] = set()
+
+    def add_once(obj: TeklaModelObject) -> None:
+        """Add an object to the new selection unless it is there already."""
+        if obj.guid not in seen_guids:
+            seen_guids.add(obj.guid)
+            filtered_parts.Add(obj.model_object)
+
     for selected_object in wrap_model_objects(selected_objects):
         try:
             assembly = selected_object.get_top_level_assembly()
@@ -374,19 +330,16 @@ def select_related_elements(
             logger.debug("No top-level assembly for %s, skipping", selected_object.guid)
             continue
         if mode == "Assembly":
-            filtered_parts.Add(assembly.model_object)
+            add_once(assembly)
         elif mode == "Main Part":
             try:
-                filtered_parts.Add(assembly.main_part.model_object)
+                add_once(assembly.main_part)
             except ValueError:
                 logger.warning("Assembly %s has no main part, skipping", assembly.guid)
                 continue
         elif mode == "Parts":
-            # Several selected elements can share one assembly, so add each part once
             for part in assembly.get_all_parts(include_embeds):
-                if part.guid not in seen_part_guids:
-                    seen_part_guids.add(part.guid)
-                    filtered_parts.Add(part.model_object)
+                add_once(part)
         processed_count += 1
 
     TeklaModel.select_objects(filtered_parts)

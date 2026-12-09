@@ -14,7 +14,7 @@ if not load_dlls():
     )
 
 
-from System import Type as SystemType, Array as SystemArray, Int32
+from System import Type as SystemType, Array as SystemArray, DateTime as SystemDateTime, Double as SystemDouble, Int32
 from System.Reflection import BindingFlags
 from System.Collections import ArrayList, Hashtable
 from System.Collections.Generic import Dictionary, List
@@ -30,6 +30,7 @@ from Tekla.Structures.Model import (
     Assembly,
     BaseWeld,
     Beam,
+    Weld,
     Boolean,
     BooleanPart,
     BoltArray,
@@ -75,10 +76,31 @@ from Tekla.Structures.Filtering import (
     StringConstantFilterExpression,
     BinaryFilterExpression,
     StringOperatorType,
+    Filter,
     FilterExpression,
+    FilterExpressionFileType,
+    BooleanConstantFilterExpression,
+    BooleanOperatorType,
+    DateTimeConstantFilterExpression,
+    DateTimeOperatorType,
 )
-from Tekla.Structures.Filtering.Categories import PartFilterExpressions, ObjectFilterExpressions, TemplateFilterExpressions
-from Tekla.Structures.Catalogs import CatalogHandler, MaterialItem, MaterialItemEnumerator, ProfileItem, ProfileItemEnumerator, RebarItem
+from Tekla.Structures.Filtering.Categories import (
+    AssemblyFilterExpressions,
+    BoltFilterExpressions,
+    ComponentFilterExpressions,
+    LogicalAreaFilterExpressions,
+    ObjectFilterExpressions,
+    PartFilterExpressions,
+    PourBreakFilterExpressions,
+    PourObjectFilterExpressions,
+    PourUnitFilterExpressions,
+    ReferenceObjectFilterExpressions,
+    ReinforcingBarFilterExpressions,
+    SurfaceFilterExpressions,
+    TemplateFilterExpressions,
+    WeldFilterExpressions,
+)
+from Tekla.Structures.Catalogs import BoltItem, CatalogHandler, MaterialItem, MaterialItemEnumerator, ProfileItem, ProfileItemEnumerator, RebarItem
 from Tekla.Structures.Drawing import (
     Drawing,
     DrawingEnumerator,
@@ -136,6 +158,8 @@ from Tekla.Structures.Drawing import (
 # Export everything
 __all__ = [
     "SystemType",
+    "SystemDateTime",
+    "SystemDouble",
     "SystemArray",
     "Int32",
     "BindingFlags",
@@ -160,6 +184,7 @@ __all__ = [
     "ModelObjectSelector",
     "Assembly",
     "BaseWeld",
+    "Weld",
     "Beam",
     "Boolean",
     "BooleanPart",
@@ -205,10 +230,28 @@ __all__ = [
     "StringConstantFilterExpression",
     "BinaryFilterExpression",
     "StringOperatorType",
+    "Filter",
     "FilterExpression",
-    "PartFilterExpressions",
+    "FilterExpressionFileType",
+    "BooleanConstantFilterExpression",
+    "BooleanOperatorType",
+    "DateTimeConstantFilterExpression",
+    "DateTimeOperatorType",
+    "AssemblyFilterExpressions",
+    "BoltFilterExpressions",
+    "ComponentFilterExpressions",
+    "LogicalAreaFilterExpressions",
     "ObjectFilterExpressions",
+    "PartFilterExpressions",
+    "PourBreakFilterExpressions",
+    "PourObjectFilterExpressions",
+    "PourUnitFilterExpressions",
+    "ReferenceObjectFilterExpressions",
+    "ReinforcingBarFilterExpressions",
+    "SurfaceFilterExpressions",
     "TemplateFilterExpressions",
+    "WeldFilterExpressions",
+    "BoltItem",
     "CatalogHandler",
     "MaterialItem",
     "MaterialItemEnumerator",

@@ -8,15 +8,17 @@ import filecmp
 import re
 import shutil
 import time
+from contextlib import contextmanager
 from functools import wraps, lru_cache
 from typing import Any, Literal
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 
 from tekla_mcp_server.config import get_tolerance, get_advanced_option_directories, get_config_dir
 from tekla_mcp_server.init import logger
 from tekla_mcp_server.models import BaseComponent
+from tekla_mcp_server.geometry import FloatArray, OrientedBox, smaller_box
 
 from tekla_mcp_server.tekla.loader import (
     Point,
@@ -37,6 +39,7 @@ from tekla_mcp_server.tekla.loader import (
     View,
     TeklaStructuresInfo,
     List,
+    BoltItem,
     CatalogHandler,
     ProfileItem,
     MaterialItem,
@@ -44,13 +47,14 @@ from tekla_mcp_server.tekla.loader import (
     TeklaStructuresSettings,
     BooleanPart,
     Operation,
+    Part,
 )
 
 from tekla_mcp_server.utils import log_function_call
 
 
 from tekla_mcp_server.tekla.wrappers.model import TeklaModel
-from tekla_mcp_server.tekla.wrappers.model_object import TeklaModelObject, TeklaAssembly, TeklaPart, TeklaReinforcement, wrap_model_objects
+from tekla_mcp_server.tekla.wrappers.model_object import TeklaModelObject, TeklaAssembly, TeklaPart, TeklaReinforcement, wrap_model_object, wrap_model_objects
 
 
 def ensure_transformation_plane(func: Callable[..., Any]) -> Callable[..., Any]:
@@ -66,6 +70,18 @@ def ensure_transformation_plane(func: Callable[..., Any]) -> Callable[..., Any]:
 
     @wraps(func)
     def wrapper(model: TeklaModel, component: Any, *args: Any, **kwargs: Any) -> Any:
+        """
+        Run `func` in the first object's local plane.
+
+        Args:
+            model: Tekla model wrapper
+            component: Component to pass through
+            args: Target objects and extra args
+            kwargs: Extra keyword args
+
+        Returns:
+            Result of `func`
+        """
         # Determine the number of objects in args
         selected_object = args[0]  # Supports only the first element
 
@@ -397,6 +413,147 @@ def get_candidates_in_bounding_box(element: TeklaModelObject, tolerance: float) 
     return candidates
 
 
+def get_objects_in_bounding_box(
+    element: TeklaModelObject, tolerance: float, types: tuple[type, ...], skip_ids: set[int] | None = None, skipped_found: set[int] | None = None
+) -> list[TeklaModelObject]:
+    """
+    Find objects of the given .NET types within element's bounding box.
+
+    The search returns every part, rebar, cut and weld in the box. Loading an instance
+    costs far more than the search, so only objects of `types` that are not in `skip_ids`
+    are loaded.
+
+    Args:
+        element: The element to get bounding box from
+        tolerance: Extra distance to expand the bounding box in all directions
+        types: Tekla classes to keep, e.g. `(Part,)` or `(Reinforcement,)`
+        skip_ids: Object IDs to leave out without loading them, e.g. the element's own parts
+        skipped_found: Receives the IDs from `skip_ids` that the search found
+
+    Returns:
+        Wrapped objects found within the expanded bounding box
+    """
+    aabb = element.bounding_box
+    if not aabb:
+        return []
+    skip_ids = skip_ids or set()
+    min_point = Point(aabb.min_x - tolerance, aabb.min_y - tolerance, aabb.min_z - tolerance)
+    max_point = Point(aabb.max_x + tolerance, aabb.max_y + tolerance, aabb.max_z + tolerance)
+    enumerator = ModelObjectSelector().GetObjectsByBoundingBox(min_point, max_point)
+    enumerator.SelectInstances = False
+    found: list[TeklaModelObject] = []
+    while enumerator.MoveNext():
+        obj = enumerator.Current
+        # Not `isinstance(obj, types)`: a type tuple narrows the .NET object to `object` for mypy
+        if not any(isinstance(obj, t) for t in types):
+            continue
+        if obj.Identifier.ID in skip_ids:
+            if skipped_found is not None:
+                skipped_found.add(obj.Identifier.ID)
+            continue
+        if obj.Select():
+            wrapped = wrap_model_object(obj)
+            if wrapped is not None:
+                found.append(wrapped)
+    logger.debug("Bounding box search for %s: loaded %d objects of %s", element.guid, len(found), [t.__name__ for t in types])
+    return found
+
+
+def get_parts_in_extent(min_point: FloatArray, max_point: FloatArray, max_objects: int) -> list[TeklaPart]:
+    """
+    Find parts whose extent intersects an axis-aligned box in the current work plane.
+
+    The search also returns rebars, cuts and welds. Loading every instance costs about
+    ten times more than the search itself, so only the parts are loaded, and only when
+    the search found no more than `max_objects` objects.
+
+    Args:
+        min_point: Box minimum corner
+        max_point: Box maximum corner
+        max_objects: Most objects of any type the search may return
+
+    Returns:
+        Wrapped parts
+
+    Raises:
+        ValueError: If the search found more than `max_objects` objects.
+    """
+    enumerator = ModelObjectSelector().GetObjectsByBoundingBox(Point(*min_point), Point(*max_point))
+    if enumerator.GetSize() > max_objects:
+        raise ValueError(f"Search area holds {enumerator.GetSize()} objects, more than the {max_objects} one search may load. Use a smaller `radius_mm` or a smaller source.")
+    enumerator.SelectInstances = False
+    parts: list[TeklaPart] = []
+    while enumerator.MoveNext():
+        obj = enumerator.Current
+        if isinstance(obj, Part) and obj.Select():
+            wrapped = wrap_model_object(obj)
+            if isinstance(wrapped, TeklaPart):
+                parts.append(wrapped)
+    return parts
+
+
+@contextmanager
+def global_work_plane(model: TeklaModel) -> Iterator[Any]:
+    """
+    Run a block in the global work plane and restore the previous plane afterwards.
+
+    Args:
+        model: Tekla model wrapper
+
+    Yields:
+        The work plane handler, for temporary switches inside the block
+    """
+    handler = model.model.GetWorkPlaneHandler()
+    saved_plane = handler.GetCurrentTransformationPlane()
+    try:
+        handler.SetCurrentTransformationPlane(TransformationPlane())
+        yield handler
+    finally:
+        handler.SetCurrentTransformationPlane(saved_plane)
+
+
+def get_oriented_box(part: TeklaPart, work_plane_handler: Any) -> OrientedBox | None:
+    """
+    Build the box of a part: the smaller of its extent in its own coordinate system and its global extent.
+
+    Both boxes enclose the part. The own-axis box is tight for straight members at any
+    angle, but a bent PolyBeam's coordinate system follows only its first segment, so
+    its own-axis box can be metres too large. The global box is then the tighter one.
+
+    Must run in the global work plane (`global_work_plane`). The part's plane is set
+    only to read the solid and the global plane is set again before returning.
+
+    Args:
+        part: Part to measure
+        work_plane_handler: Handler from `global_work_plane`
+
+    Returns:
+        The box in global coordinates, or None when the part has no solid
+    """
+    cs = part.model_object.GetCoordinateSystem()
+    try:
+        work_plane_handler.SetCurrentTransformationPlane(TransformationPlane(cs))
+        solid = part.get_solid()
+        if solid is None:
+            return None
+        mn, mx = solid.MinimumPoint, solid.MaximumPoint
+    finally:
+        work_plane_handler.SetCurrentTransformationPlane(TransformationPlane())
+    own_box = OrientedBox.from_local_extent(
+        (cs.Origin.X, cs.Origin.Y, cs.Origin.Z),
+        (cs.AxisX.X, cs.AxisX.Y, cs.AxisX.Z),
+        (cs.AxisY.X, cs.AxisY.Y, cs.AxisY.Z),
+        (mn.X, mn.Y, mn.Z),
+        (mx.X, mx.Y, mx.Z),
+    )
+    global_solid = part.get_solid()
+    if global_solid is None:
+        return own_box
+    gmn, gmx = global_solid.MinimumPoint, global_solid.MaximumPoint
+    global_box = OrientedBox.from_local_extent((0, 0, 0), (1, 0, 0), (0, 1, 0), (gmn.X, gmn.Y, gmn.Z), (gmx.X, gmx.Y, gmx.Z))
+    return smaller_box(own_box, global_box)
+
+
 def iterate_boolean_parts(model_object: ModelObject, types: tuple[type, ...] = (BooleanPart,)) -> list[ModelObject]:
     """
     Iterate over boolean parts attached to a model object.
@@ -436,7 +593,12 @@ def get_all_profiles() -> list[dict[str, str]]:
 
 @lru_cache
 def _read_all_profiles() -> list[dict[str, str]]:
-    """Read every profile from the catalog. Cached, assumes the catalog is connected."""
+    """
+    Read every profile from the catalog. Cached, assumes the catalog is connected.
+
+    Returns:
+        Profile dicts with 'name', 'type' and 'sub_type'
+    """
     catalog = CatalogHandler()
     profiles = catalog.GetLibraryProfileItems()
     result = []
@@ -473,7 +635,12 @@ def get_all_materials() -> list[dict[str, str]]:
 
 @lru_cache
 def _read_all_materials() -> list[dict[str, str]]:
-    """Read every material from the catalog. Cached, assumes the catalog is connected."""
+    """
+    Read every material from the catalog. Cached, assumes the catalog is connected.
+
+    Returns:
+        Material dicts with 'name' and 'type'
+    """
     catalog = CatalogHandler()
     materials = catalog.GetMaterialItems()
     result = []
@@ -488,6 +655,34 @@ def _read_all_materials() -> list[dict[str, str]]:
                 }
             )
     return result
+
+
+def find_catalog_component(name: str) -> str | None:
+    """
+    Find a component in Tekla's component catalog by name, in any case.
+
+    Not cached, so a custom component added during the session is found. Reading the
+    catalog takes well under a second.
+
+    Args:
+        name: Component name
+
+    Returns:
+        The catalog's spelling of the name, or None when the catalog has no such component
+
+    Raises:
+        ConnectionError: If the component catalog is unavailable
+    """
+    catalog = CatalogHandler()
+    if not catalog.GetConnectionStatus():
+        raise ConnectionError("Tekla's component catalog is unavailable, so the component name cannot be checked")
+    wanted = name.strip().lower()
+    items = catalog.GetComponentItems()
+    while items.MoveNext():
+        catalog_name = str(items.Current.Name)
+        if catalog_name.lower() == wanted:
+            return catalog_name
+    return None
 
 
 def get_all_rebar_items() -> list[dict[str, str]]:
@@ -508,7 +703,12 @@ def get_all_rebar_items() -> list[dict[str, str]]:
 
 @lru_cache
 def _read_all_rebar_items() -> list[dict[str, str]]:
-    """Read every rebar item from the catalog. Cached, assumes the catalog is connected."""
+    """
+    Read every rebar item from the catalog. Cached, assumes the catalog is connected.
+
+    Returns:
+        Rebar dicts with 'grade' and 'size'
+    """
     catalog = CatalogHandler()
     rebars = catalog.GetRebarItems()
     result = []
@@ -522,6 +722,40 @@ def _read_all_rebar_items() -> list[dict[str, str]]:
                 }
             )
 
+    return result
+
+
+def get_all_bolt_items() -> list[dict[str, Any]]:
+    """
+    Get all bolt standard/size combinations from the Tekla bolt catalog.
+
+    The connection check stays outside the cache (see `get_all_profiles`) so a
+    disconnected catalog is not cached as an empty list.
+
+    Returns:
+        List of bolt dicts with 'standard' and 'size' keys, or an empty list when the
+        catalog is unavailable.
+    """
+    if not CatalogHandler().GetConnectionStatus():
+        return []
+    return _read_all_bolt_items()
+
+
+@lru_cache
+def _read_all_bolt_items() -> list[dict[str, Any]]:
+    """
+    Read every bolt item from the catalog. Cached, assumes the catalog is connected.
+
+    Returns:
+        Bolt dicts with 'standard' and 'size'
+    """
+    catalog = CatalogHandler()
+    bolts = catalog.GetBoltItems()
+    result = []
+    while bolts.MoveNext():
+        item = bolts.Current
+        if isinstance(item, BoltItem):
+            result.append({"standard": item.Standard, "size": item.Size})
     return result
 
 
@@ -675,7 +909,6 @@ def get_report_templates() -> list[str]:
     return sorted(template_names)
 
 
-@lru_cache
 def get_available_attribute_files(file_extension: str) -> list[str]:
     """
     Get available Tekla attribute file names for the given extension.
@@ -692,6 +925,36 @@ def get_available_attribute_files(file_extension: str) -> list[str]:
     if not file_extension.startswith("."):
         file_extension = f".{file_extension}"
 
+    # The model's own attributes folder is one search location among several, so a
+    # failure here must not kill the whole lookup. It must still be visible though -
+    # silently returning a short list looks like "no such setting exists" to the caller.
+    model_path = ""
+    try:
+        model_path = TeklaModel().model_path
+    except Exception as e:
+        logger.warning("Could not read the model's attributes folder while listing '%s' files, results are incomplete: %s", file_extension, e)
+    return list(_attribute_files(file_extension, model_path))
+
+
+def refresh_attribute_files() -> None:
+    """
+    Forget the cached attribute file lists, so a file written since the last scan shows up.
+    """
+    _attribute_files.cache_clear()
+
+
+@lru_cache
+def _attribute_files(file_extension: str, model_path: str) -> tuple[str, ...]:
+    """
+    Scan the attribute folders for files with the given extension.
+
+    Args:
+        file_extension: File extension including the dot
+        model_path: Model folder, empty when unknown. Part of the cache key
+
+    Returns:
+        Sorted file stems
+    """
     paths: list[Path] = []
 
     for option_name in ("XS_FIRM", "XS_PROJECT"):
@@ -703,22 +966,33 @@ def get_available_attribute_files(file_extension: str) -> list[str]:
             if path.is_dir():
                 paths.append(path.resolve())
 
-    # The model's own attributes folder is one search location among several, so a
-    # failure here must not kill the whole lookup. It must still be visible though -
-    # silently returning a short list looks like "no such setting exists" to the caller.
-    try:
-        model = TeklaModel()
-        model_path = model.model_path
-        if model_path:
-            attributes_dir = Path(model_path) / "attributes"
-            if attributes_dir.is_dir():
-                paths.append(attributes_dir.resolve())
-    except Exception as e:
-        logger.warning("Could not read the model's attributes folder while listing '%s' files, results are incomplete: %s", file_extension, e)
+    if model_path:
+        attributes_dir = Path(model_path) / "attributes"
+        if attributes_dir.is_dir():
+            paths.append(attributes_dir.resolve())
 
     names: set[str] = set()
     for dir_path in paths:
         for file in dir_path.rglob(f"*{file_extension}"):
             names.add(file.stem)
 
-    return sorted(names)
+    return tuple(sorted(names))
+
+
+def require_selection_filter(filter_name: str) -> None:
+    """
+    Check that a saved Tekla selection filter with this name exists.
+
+    Args:
+        filter_name: Selection filter name
+
+    Raises:
+        ValueError: If no such filter is available.
+    """
+    available = get_available_attribute_files(".SObjGrp") + ["standard"]
+    if filter_name not in available:
+        # The list is cached, so a filter saved after it was read needs one fresh scan
+        _attribute_files.cache_clear()
+        available = get_available_attribute_files(".SObjGrp") + ["standard"]
+    if filter_name not in available:
+        raise ValueError(f"Filter '{filter_name}' not found. Available filters: {available}")

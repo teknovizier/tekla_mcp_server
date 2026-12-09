@@ -20,190 +20,6 @@ import pathvalidate
 from tekla_mcp_server.init import logger
 
 
-class BBox(tuple):
-    """
-    Axis-aligned 2D bounding box.
-
-    Stores (xmin, ymin, xmax, ymax) and provides geometric analysis methods.
-    Subclasses tuple so it is JSON-serialisable and supports unpacking.
-    """
-
-    def __new__(cls, xmin: float, ymin: float, xmax: float, ymax: float) -> BBox:
-        return tuple.__new__(cls, (xmin, ymin, xmax, ymax))
-
-    @property
-    def xmin(self) -> float:
-        """Minimum X coordinate."""
-        return self[0]
-
-    @property
-    def ymin(self) -> float:
-        """Minimum Y coordinate."""
-        return self[1]
-
-    @property
-    def xmax(self) -> float:
-        """Maximum X coordinate."""
-        return self[2]
-
-    @property
-    def ymax(self) -> float:
-        """Maximum Y coordinate."""
-        return self[3]
-
-    @property
-    def width(self) -> float:
-        """Width along X axis (xmax - xmin)."""
-        return self.xmax - self.xmin
-
-    @property
-    def height(self) -> float:
-        """Height along Y axis (ymax - ymin)."""
-        return self.ymax - self.ymin
-
-    @property
-    def cx(self) -> float:
-        """Center X coordinate."""
-        return (self.xmin + self.xmax) / 2
-
-    @property
-    def cy(self) -> float:
-        """Center Y coordinate."""
-        return (self.ymin + self.ymax) / 2
-
-    @property
-    def area(self) -> float:
-        """Bounding box area."""
-        return self.width * self.height
-
-    @staticmethod
-    def from_points(points: list[tuple[float, float]]) -> BBox:
-        """
-        Compute the tight axis-aligned bounding box enclosing all given points.
-
-        Args:
-            points: List of (x, y) coordinates.
-
-        Returns:
-            BBox covering all points.
-        """
-        xs = [p[0] for p in points]
-        ys = [p[1] for p in points]
-        return BBox(min(xs), min(ys), max(xs), max(ys))
-
-    def overlaps(self, other: BBox) -> bool:
-        """
-        Check whether two axis-aligned rectangles intersect.
-
-        Args:
-            other: Another bounding box.
-
-        Returns:
-            True if the rectangles overlap.
-        """
-        return self.xmin < other.xmax and other.xmin < self.xmax and self.ymin < other.ymax and other.ymin < self.ymax
-
-    def contains_point(self, x: float, y: float) -> bool:
-        """
-        Check if a point is inside this bounding box (inclusive).
-
-        Args:
-            x: X coordinate.
-            y: Y coordinate.
-
-        Returns:
-            True if the point lies within the box.
-        """
-        return self.xmin <= x <= self.xmax and self.ymin <= y <= self.ymax
-
-    def inset(self, pad: float) -> BBox:
-        """
-        Shrink the bounding box inward by `pad` on every side.
-
-        Each axis is handled independently: an axis too narrow to absorb the padding
-        collapses to its own center, while the other keeps its extent. Collapsing both
-        axes together would reduce a long, thin box - a narrow view frame, say - to a
-        single point, hiding it from every check that works on the inset frame.
-
-        Args:
-            pad: Distance to inset from each edge.
-
-        Returns:
-            A new inset BBox.
-        """
-        if self.width <= 2 * pad:
-            x0 = x1 = self.cx
-        else:
-            x0, x1 = self.xmin + pad, self.xmax - pad
-        if self.height <= 2 * pad:
-            y0 = y1 = self.cy
-        else:
-            y0, y1 = self.ymin + pad, self.ymax - pad
-        return BBox(x0, y0, x1, y1)
-
-    def intersection(self, other: BBox) -> BBox | None:
-        """
-        Return the overlapping region of two bounding boxes.
-
-        Args:
-            other: Another bounding box.
-
-        Returns:
-            The intersection BBox, or None if they do not overlap.
-        """
-        ox0 = max(self.xmin, other.xmin)
-        oy0 = max(self.ymin, other.ymin)
-        ox1 = min(self.xmax, other.xmax)
-        oy1 = min(self.ymax, other.ymax)
-        if ox0 <= ox1 and oy0 <= oy1:
-            return BBox(ox0, oy0, ox1, oy1)
-        return None
-
-    def union(self, other: BBox) -> BBox:
-        """
-        Return the minimal BBox that encloses both input boxes.
-
-        Args:
-            other: Another bounding box.
-
-        Returns:
-            The union BBox.
-        """
-        return BBox(
-            min(self.xmin, other.xmin),
-            min(self.ymin, other.ymin),
-            max(self.xmax, other.xmax),
-            max(self.ymax, other.ymax),
-        )
-
-    def gap(self, other: BBox) -> float:
-        """
-        Euclidean gap between two bounding boxes.
-
-        Returns 0.0 if they overlap or touch.
-
-        Args:
-            other: Another bounding box.
-
-        Returns:
-            Distance between the boxes.
-        """
-        dx = max(other.xmin - self.xmax, self.xmin - other.xmax, 0.0)
-        dy = max(other.ymin - self.ymax, self.ymin - other.ymax, 0.0)
-        return math.hypot(dx, dy)
-
-
-class Segment(tuple):
-    """
-    2D line segment from (x0, y0) to (x1, y1).
-
-    Subclasses tuple so it is JSON-serialisable and supports unpacking.
-    """
-
-    def __new__(cls, x0: float, y0: float, x1: float, y1: float) -> Segment:
-        return tuple.__new__(cls, ((x0, y0), (x1, y1)))
-
-
 def normalize_attribute_name(name: str) -> str:
     """
     Normalize attribute name for comparison.
@@ -280,6 +96,16 @@ def log_function_call(func: Callable) -> Callable:
 
     @wraps(func)
     def wrapper(*args: Any, **kwargs: Any) -> Any:
+        """
+        Log the call and invoke the wrapped function.
+
+        Args:
+            *args: Positional arguments
+            **kwargs: Keyword arguments
+
+        Returns:
+            Wrapped function result
+        """
         logger.debug("[%s] called with args=%s, kwargs=%s", func.__name__, args, kwargs)
         return func(*args, **kwargs)
 
@@ -298,8 +124,28 @@ def mcp_handler(scope: Literal["tool", "resource"] = "tool") -> Callable:
     """
 
     def decorator(func: Callable) -> Callable:
+        """
+        Wrap `func` with logging and error handling.
+
+        Args:
+            func: Tool or resource function
+
+        Returns:
+            Wrapped function
+        """
+
         @wraps(func)
         def wrapper(*args: Any, **kwargs: Any) -> Any:
+            """
+            Invoke `func` and convert exceptions to error results.
+
+            Args:
+                *args: Positional arguments
+                **kwargs: Keyword arguments
+
+            Returns:
+                Function result or error result
+            """
             logger.info("[%s] called with args=%s, kwargs=%s", func.__name__, args, kwargs)
             try:
                 return func(*args, **kwargs)
@@ -412,6 +258,15 @@ def parse_coordinate_string(coord_str: str) -> list[float]:
         return []
 
     def expand_parts(coord_str: str) -> list[float]:
+        """
+        Expand 'N*value' shorthand into a list of floats.
+
+        Args:
+            coord_str: Space-separated coordinate values
+
+        Returns:
+            Expanded values
+        """
         parts = coord_str.strip().split()
         result = []
         for part in parts:
@@ -488,9 +343,37 @@ def build_grid_axis(coord_str: str, label_str: str) -> dict[str, list]:
     return {"coords": coords, "labels": labels}
 
 
+def find_bolt_catalog_error(standard: str, size: float, catalog: list[dict[str, Any]]) -> str | None:
+    """
+    Check a bolt standard and size combination against the bolt catalog.
+
+    Tekla accepts any standard and size on `Modify()` without complaint, so an
+    unknown combination has to be caught before it is written.
+
+    Args:
+        standard: Bolt standard (catalog identifier)
+        size: Bolt diameter in mm
+        catalog: Catalog items with 'standard' and 'size' keys, as returned by `get_all_bolt_items`
+
+    Returns:
+        An error message if the combination is not in the catalog, else None
+    """
+    sizes = sorted({float(item["size"]) for item in catalog if item["standard"] == standard})
+    if not sizes:
+        standards = sorted({item["standard"] for item in catalog})
+        return f"Bolt standard '{standard}' is not in the bolt catalog. Available standards: {standards}"
+    # Catalog sizes are single precision, e.g. 15.869999885559082 for a 5/8 inch bolt
+    if not any(math.isclose(size, s, abs_tol=0.01) for s in sizes):
+        return f"Bolt size {size} is not available for standard '{standard}'. Available sizes: {[round(s, 2) for s in sizes]}"
+    return None
+
+
 def validate_property_type(property_type: type) -> None:
     """
     Validates that the given type is one of the supported types: str, int, or float.
+
+    Args:
+        property_type: Type to validate
 
     Raises:
         TypeError: If the type is not supported.
