@@ -219,7 +219,6 @@ class TestPutComponentsCatalogCheck:
         find.assert_not_called()
         manage.assert_called_once()
 
-
 # --- modify_components_by_names ---------------------------------------------------------
 
 
@@ -302,3 +301,4 @@ def test_every_host_failing_is_an_error():
 
 class FakeCustomPart(MagicMock):
     """Stand-in for `CustomPart`, which the wrappers have no class for."""
+    
