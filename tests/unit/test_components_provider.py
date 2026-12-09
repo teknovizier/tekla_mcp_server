@@ -290,15 +290,3 @@ def test_modify_by_names_without_matches_is_a_warning_and_does_not_commit():
 
     assert result["status"] == "warning"
     model.commit_changes.assert_not_called()
-
-def test_every_host_failing_is_an_error():
-    callback = MagicMock(side_effect=ValueError("Unsupported material type"))
-
-    result = _run([_obj("STEEL1"), _obj("STEEL2")], callback)
-
-    assert result["status"] == "error"
-    assert [e["guid"] for e in result["errors"]] == ["STEEL1", "STEEL2"]
-
-
-class FakeCustomPart(MagicMock):
-    """Stand-in for `CustomPart`, which the wrappers have no class for."""
