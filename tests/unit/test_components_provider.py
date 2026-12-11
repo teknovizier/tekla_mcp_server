@@ -218,4 +218,3 @@ class TestPutComponentsCatalogCheck:
         _, find, manage = self._put("MeshBars", None)
         find.assert_not_called()
         manage.assert_called_once()
-
