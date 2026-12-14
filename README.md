@@ -37,6 +37,10 @@ This server enables interaction with **Tekla Structures**, helping users automat
 
 To use this server, one must first install and configure an MCP client.
 
+### Standalone Tekla macro
+
+`config/macros/modeling/TeklaMCPCreateWebStiffeners.cs` creates transverse web stiffener plates on a picked beam. Copy the file to Tekla's `XS_MACRO_DIRECTORY` and run it from **Tools > Macros**. Select the beam, set plate dimensions and properties in the dialog, then pick one or more locations. Press **Esc** to finish picking. The default plate material is inherited from the beam, or S235JR when unavailable.
+
 ### Features
 
 - **Modular Architecture**: Powered by FastMCP 4, with toolset organization through modular providers (Selection, View, Properties, Components, Operations, Drawings, Modeling).
