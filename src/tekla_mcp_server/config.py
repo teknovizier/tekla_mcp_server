@@ -465,6 +465,16 @@ def get_export_timeout() -> float:
     return float(_load_settings().get("drawings", {}).get("timeout", 120))
 
 
+def get_macro_timeout() -> float:
+    """
+    Get the maximum time in seconds to wait for a Tekla macro to finish.
+
+    Returns:
+        Timeout in seconds (default 600)
+    """
+    return float(_load_settings().get("macros", {}).get("timeout", 600))
+
+
 def get_export_output_dir() -> str:
     """
     Get the configured drawing-export output directory.

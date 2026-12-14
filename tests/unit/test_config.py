@@ -7,7 +7,7 @@ from typing import Any
 import pytest
 from unittest.mock import patch
 
-from tekla_mcp_server.config import Config, get_config, get_report_preview_max_chars, get_report_preview_timeout, get_tolerance, _load_json, _load_settings
+from tekla_mcp_server.config import Config, get_config, get_macro_timeout, get_report_preview_max_chars, get_report_preview_timeout, get_tolerance, _load_json, _load_settings
 from tekla_mcp_server.models import ElementTypes
 
 
@@ -105,6 +105,22 @@ class TestReportPreviewConfig:
         with patch("tekla_mcp_server.config._load_settings") as mock_settings:
             mock_settings.return_value = {"tekla_path": "C:\\Tekla", "reports": {"preview_timeout": 120}}
             assert get_report_preview_timeout() == 120.0
+
+
+class TestMacroTimeout:
+    """Test get_macro_timeout."""
+
+    def test_macro_timeout_default(self):
+        """Returns default when macros section is absent."""
+        with patch("tekla_mcp_server.config._load_settings") as mock_settings:
+            mock_settings.return_value = {"tekla_path": "C:\\Tekla"}
+            assert get_macro_timeout() == 600.0
+
+    def test_macro_timeout_from_config(self):
+        """Reads value from macros.timeout."""
+        with patch("tekla_mcp_server.config._load_settings") as mock_settings:
+            mock_settings.return_value = {"tekla_path": "C:\\Tekla", "macros": {"timeout": 45}}
+            assert get_macro_timeout() == 45.0
 
 
 class TestGetTolerance:

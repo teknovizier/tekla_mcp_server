@@ -26,6 +26,9 @@
         "preview_max_chars": 2000,
         "preview_timeout": 30
     },
+    "macros": {
+        "timeout": 600
+    },
     "drawings": {
         "timeout": 120,
         "output_dir": ".\\PlotFiles",

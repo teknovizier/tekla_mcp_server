@@ -94,6 +94,12 @@ Tolerances are grouped by domain: `model` for model operations and `drawings` fo
 | `reports.preview_max_chars` | `2000` | Max characters returned in `content_preview` of `create_report`. Set to `0` to disable the preview (the file is not read). |
 | `reports.preview_timeout` | `30` | Max seconds `create_report` blocks waiting for the report file to appear on disk before returning a warning. |
 
+### Macros
+
+| Property | Default | Description |
+|----------|---------|-------------|
+| `macros.timeout` | `600` | Max seconds a tool waits for a Tekla macro it started to finish before raising an error. Tekla cannot stop a macro, so one that hangs may still be running after the error, check Tekla before running another. |
+
 ### Drawings
 
 | Property | Default | Description |

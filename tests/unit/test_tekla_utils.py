@@ -159,6 +159,39 @@ def test_wait_for_macro_polls_until_finished():
     assert sleep.call_count == 2
 
 
+def test_wait_for_macro_raises_when_the_macro_never_finishes():
+    """A macro that keeps running past the timeout raises and names the macro and the wait."""
+    with (
+        patch("tekla_mcp_server.tekla.utils.Operation") as operation,
+        patch("tekla_mcp_server.tekla.utils.time.sleep"),
+        patch("tekla_mcp_server.tekla.utils.time.monotonic", side_effect=[0.0, 1.0, 2.0, 3.0, 4.0]),
+    ):
+        operation.IsMacroRunning.return_value = True
+        with pytest.raises(RuntimeError, match=r"MCP_TEST\.cs.*within 3 s.*may still be running"):
+            wait_for_macro("MCP_TEST.cs", timeout=3.0)
+
+
+def test_wait_for_macro_uses_the_configured_timeout_by_default():
+    """Without a `timeout` argument the `macros.timeout` setting decides how long to wait."""
+    with (
+        patch("tekla_mcp_server.tekla.utils.Operation") as operation,
+        patch("tekla_mcp_server.tekla.utils.time.sleep"),
+        patch("tekla_mcp_server.tekla.utils.time.monotonic", side_effect=[0.0, 1.0, 2.0]),
+        patch("tekla_mcp_server.tekla.utils.get_macro_timeout", return_value=2.0),
+    ):
+        operation.IsMacroRunning.return_value = True
+        with pytest.raises(RuntimeError, match=r"within 2 s"):
+            wait_for_macro("MCP_TEST.cs")
+
+
+def test_wait_for_macro_returns_at_once_when_no_macro_runs():
+    """No running macro means no sleep and no error."""
+    with patch("tekla_mcp_server.tekla.utils.Operation") as operation, patch("tekla_mcp_server.tekla.utils.time.sleep") as sleep:
+        operation.IsMacroRunning.return_value = False
+        wait_for_macro("MCP_TEST.cs")
+    sleep.assert_not_called()
+
+
 def _model_with_filters(tmp_path, name: str, filters: list[str]) -> str:
     """Create a model folder whose attributes hold the given selection filters."""
     attributes = tmp_path / name / "attributes"

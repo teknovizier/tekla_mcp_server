@@ -15,7 +15,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 
-from tekla_mcp_server.config import get_tolerance, get_advanced_option_directories, get_config_dir
+from tekla_mcp_server.config import get_tolerance, get_advanced_option_directories, get_config_dir, get_macro_timeout
 from tekla_mcp_server.init import logger
 from tekla_mcp_server.models import BaseComponent
 from tekla_mcp_server.geometry import FloatArray, OrientedBox, smaller_box
@@ -887,18 +887,29 @@ def get_macros() -> list[str]:
     return sorted(macro_names)
 
 
-def wait_for_macro(macro_name: str, poll_interval: float = 1.0) -> None:
+def wait_for_macro(macro_name: str, poll_interval: float = 1.0, timeout: float | None = None) -> None:
     """
-    Block until Tekla reports that no macro is running.
+    Block until Tekla reports that no macro is running, or raise after `timeout`.
 
     `Operation.RunMacro` only starts the macro and returns, so a caller that relies on
     the macro's effect must wait before touching the selection or checking the model.
+    A macro that hangs would otherwise block the caller forever. Tekla offers no way to stop a macro,
+    so after the timeout it may still run.
 
     Args:
-        macro_name: Macro file name, used in the log message
+        macro_name: Macro file name, used in the log and error messages
         poll_interval: Seconds between `IsMacroRunning()` checks
+        timeout: Seconds to wait before giving up, the `macros.timeout` setting when omitted
+
+    Raises:
+        RuntimeError: If a macro is still running after `timeout` seconds.
     """
+    if timeout is None:
+        timeout = get_macro_timeout()
+    deadline = time.monotonic() + timeout
     while Operation.IsMacroRunning():
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"Macro '{macro_name}' did not finish within {timeout:g} s. It may still be running in Tekla, so check Tekla before running another macro")
         time.sleep(poll_interval)
     logger.debug("Macro '%s' finished", macro_name)
 
