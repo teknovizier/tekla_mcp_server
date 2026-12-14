@@ -45,7 +45,7 @@ from tekla_mcp_server.drawing_export import (
     pdf_print_options_outputs_single_file,
 )
 from tekla_mcp_server.tekla.filter_builder import to_filter_option
-from tekla_mcp_server.tekla.utils import ensure_macro_installed, ensure_export_settings_installed, get_available_attribute_files, wait_for_macro
+from tekla_mcp_server.tekla.utils import WorkPlaneScope, ensure_macro_installed, ensure_export_settings_installed, get_available_attribute_files, get_oriented_box, get_solid_vertices, wait_for_macro
 from tekla_mcp_server.providers.operations_provider import run_macro
 from tekla_mcp_server.tekla.drawing_utils import (
     matches_string_filter,
@@ -72,11 +72,11 @@ from tekla_mcp_server.dxf_operations import (
     AttachTargets,
     MARK_CLOUD_MARGIN,
 )
-from tekla_mcp_server.geometry import BBox
+from tekla_mcp_server.geometry import BBox, SectionCut, SectionDirection, beside_offset, join_section_group, push_clear, resolve_section_direction, section_cut_at, section_cut_points, sticks_out
 from tekla_mcp_server.tekla.wrappers.drawing import TeklaDrawing
 from tekla_mcp_server.tekla.wrappers.drawing_handler import TeklaDrawingHandler
 from tekla_mcp_server.tekla.wrappers.model import TeklaModel
-from tekla_mcp_server.tekla.wrappers.model_object import wrap_model_object, TeklaAssembly, TeklaBoltGroup
+from tekla_mcp_server.tekla.wrappers.model_object import wrap_model_object, TeklaAssembly, TeklaBeam, TeklaBoltGroup, TeklaPart
 from tekla_mcp_server.tekla.wrappers.view import TeklaDrawingView
 from tekla_mcp_server.tekla.loader import (
     BaseRebarGroup,
@@ -87,6 +87,7 @@ from tekla_mcp_server.tekla.loader import (
     DrawingModelObject,
     ModelObject,
     Part,
+    Point,
     RebarMesh,
     RebarStrand,
     SingleRebar,
@@ -108,6 +109,11 @@ COLLISION_EXPORT_SETTING = "TEKLA_MCP_COLLISION_LAYERS"
 # standard layers, empty file prefix. Python patches its format/version/output dir
 # per call. The export macro selects it by name.
 EXPORT_BASE_SETTING = "TEKLA_MCP_EXPORT_BASE"
+
+# Length a new section line sticks out past the part on each end, in sheet mm
+SECTION_MARK_OVERHANG = 7.5
+# Space between a new section view and the view it was cut from, in sheet mm
+SECTION_VIEW_GAP = 10.0
 
 # Base PDF print setting (config/attributes) for print_drawings. Python patches
 # its paper size/orientation/multi-sheet tiling/output dir per drawing. The
@@ -173,6 +179,34 @@ def _describe_model_object(guid: str, model_obj: ModelObject) -> dict[str, Any]:
         return entry
     entry.update(_describe_wrapped_object(wrapped, ("name", "position", "profile", "material", "tekla_class")))
     return entry
+
+
+def _main_part_guid(part: Part, cache: dict[int, str | None]) -> str | None:
+    """
+    Return the GUID of the main part of the top assembly or cast unit a part belongs to.
+
+    A part in a sub-assembly, such as a lifting loop inside a cast unit, is the main
+    part of that sub-assembly only, so the walk goes up to the top assembly first.
+
+    Args:
+        part: Tekla part
+        cache: Assembly ID -> top main part GUID, filled as assemblies are read
+
+    Returns:
+        The main part GUID, None when the part has no assembly or it has no main part
+    """
+    assembly = part.GetAssembly()
+    if assembly is None:
+        return None
+    key = assembly.Identifier.ID
+    if key not in cache:
+        top = assembly
+        parent = top.GetAssembly()
+        while parent is not None:
+            top, parent = parent, parent.GetAssembly()
+        main = top.GetMainPart()
+        cache[key] = main.Identifier.GUID.ToString() if main is not None else None
+    return cache[key]
 
 
 @dataclass
@@ -1232,6 +1266,7 @@ def get_view_objects(
 
     Returns model objects only, NOT annotations (use `get_view_annotations` instead).
     Embedded detail subassemblies are reported once rather than as separate parts.
+    Parts carry `is_main_part`, true for the main part of their top assembly or cast unit.
     """
     handler = TeklaDrawingHandler()
     handler.require_active_drawing()
@@ -1245,6 +1280,8 @@ def get_view_objects(
     returned_count = 0
     has_more = False
     seen_guids: set[str] = set()
+    # Assembly ID -> GUID of its main part, read once per assembly
+    main_guids: dict[int, str | None] = {}
 
     for item in resolved:
         if returned_count >= limit:
@@ -1269,7 +1306,10 @@ def get_view_objects(
             continue
         seen_guids.add(item.guid)
         try:
-            objects.append(_describe_model_object(item.guid, item.model_obj))
+            entry = _describe_model_object(item.guid, item.model_obj)
+            if isinstance(item.model_obj, Part):
+                entry["is_main_part"] = _main_part_guid(item.model_obj, main_guids) == item.guid
+            objects.append(entry)
             returned_count += 1
         except Exception as e:
             logger.debug("Failed to describe model object %s in view '%s': %s", item.guid, view_key, e)
@@ -1681,6 +1721,201 @@ def align_section_views(
             "failed": failed,
         }
     )
+
+
+def _section_cut(mark: Any) -> SectionCut:
+    """
+    Return whether a section mark cuts vertically or horizontally in its view.
+
+    Args:
+        mark: Tekla section mark
+
+    Returns:
+        'vertical' or 'horizontal'
+    """
+    lp, rp = mark.LeftPoint, mark.RightPoint
+    return "vertical" if abs(lp.X - rp.X) < abs(lp.Y - rp.Y) else "horizontal"
+
+
+@drawings_provider.tool(tags={"drawings"}, annotations={"readOnlyHint": False, "destructiveHint": False})
+@mcp_handler(scope="tool")
+def create_section_view(
+    view_key: Annotated[str, Field(description="View to cut the section from (from `get_drawing_views`), usually the front view")],
+    part_guid: Annotated[str, Field(description="Part to cut through (from `get_view_objects`, where `is_main_part` marks the main part)")],
+    cut: Annotated[SectionCut, Field(description="Orientation of the cut line in the view")],
+    direction: Annotated[
+        SectionDirection | None,
+        Field(description="Way the section arrows point: 'left' or 'right' for a vertical cut, 'up' or 'down' for a horizontal one. Defaults to 'right' for vertical and 'down' for horizontal cuts"),
+    ] = None,
+    anchor: Annotated[
+        Literal["start", "end"],
+        Field(description="Real edge of the part's solid, as projected in the view, the cut is measured from. 'start' is the edge nearer the part's start point"),
+    ] = "start",
+    offset: Annotated[float, Field(ge=0, description="Distance in mm from the `anchor` edge into the part")] = 0.0,
+    depth: Annotated[float, Field(gt=0, description="Section depth in mm, used on both sides of the cut")] = 500.0,
+    view_settings: Annotated[str, Field(description="Saved section view settings name ('.vi' file)")] = "standard",
+    mark_settings: Annotated[str, Field(description="Saved section mark settings name ('.cs' file)")] = "standard",
+) -> ToolResult:
+    """
+    Create a section view through a part, cut `offset` from its real start or end edge.
+
+    The new view is placed next to the view's other sections of the same orientation, or beside the view.
+    """
+    look = resolve_section_direction(cut, direction)
+
+    # Tekla loads blank defaults for an unknown settings name, so check the names first
+    for name, extension in ((view_settings, ".vi"), (mark_settings, ".cs")):
+        available = sorted(set(get_available_attribute_files(extension) + ["standard"]))
+        if name not in available:
+            raise ValueError(f"Settings '{name}' ({extension}) not found. Available: {available}")
+
+    handler = TeklaDrawingHandler()
+    drawing = handler.require_active_drawing()
+    parent = handler.get_view_by_key(view_key)
+    if parent.is_sheet:
+        raise ValueError("Cannot cut a section from the sheet. Use a model view from `get_drawing_views`.")
+    if parent.view_type == "_3DView":
+        raise ValueError("Cannot cut a section from a 3D view. Use a front, top, end or section view.")
+
+    model = TeklaModel()
+    part = model.get_object_by_guid(part_guid)
+    if part is None:
+        raise ValueError(f"Part '{part_guid}' not found in the model")
+    wrapped = wrap_model_object(part)
+    if not isinstance(wrapped, TeklaPart):
+        raise ValueError(f"'{part_guid}' is a {type(part).__name__}, not a part")
+
+    # Outline of the real solid, with cuts, as seen in the view. The solid's box is exact and
+    # cheap when the part's axes follow the view's. A rotated part needs every vertex
+    view_cs = parent.view.ViewCoordinateSystem
+    with WorkPlaneScope(model) as work_plane_handler:
+        ends = (Point(part.StartPoint), Point(part.EndPoint)) if isinstance(wrapped, TeklaBeam) else None
+        box = get_oriented_box(wrapped, work_plane_handler)
+        if box is None:
+            raise ValueError(f"Part '{part_guid}' has no solid")
+        if box.aligned_with((view_cs.AxisX.X, view_cs.AxisX.Y, view_cs.AxisX.Z), (view_cs.AxisY.X, view_cs.AxisY.Y, view_cs.AxisY.Z)):
+            points = [Point(float(c[0]), float(c[1]), float(c[2])) for c in box.corners()]
+        else:
+            points = get_solid_vertices(wrapped)
+    if not parent.shows(points):
+        raise ValueError(f"Part '{part_guid}' is outside view '{view_key}'. Pick a part from `get_view_objects` of that view.")
+    extent = BBox.from_points([parent.to_view_coords(p) for p in points])
+    start, end = (parent.to_view_coords(ends[0]), parent.to_view_coords(ends[1])) if ends else (None, None)
+    cut_at, note = section_cut_at(start, end, extent, look, anchor, offset)
+
+    # A view can crop a long part. The edge must be visible and the line stays inside the view
+    shown = parent.restriction_box
+    if not shown.contains_point(*cut_at):
+        raise ValueError(f"The {anchor} edge of part '{part_guid}' is outside view '{view_key}', the view shows only part of it")
+    visible = extent.intersection(shown) or extent
+    left, right = section_cut_points(cut_at, look, visible, SECTION_MARK_OVERHANG * parent.scale)
+
+    # Sections already cut from this view with the same orientation, the group the new one joins
+    # The sheet lists the marks of every view, so it must not take part in the parent lookup
+    views = [v for v in handler.get_drawing_views() if not v.is_sheet]
+    parents = detect_section_parents(views)
+    group = [v.frame_box for v in views if v.view_key in parents and parents[v.view_key][0] == view_key and _section_cut(parents[v.view_key][1]) == cut]
+
+    section, mark = parent.create_section(left, right, depth, depth, view_settings, mark_settings)
+    try:
+        moved = _place_section(handler, section, mark, parent, group, cut, look)
+        if not drawing.commit_changes():
+            raise RuntimeError("CommitChanges() failed after creating the section view.")
+    except Exception:
+        # Leave no half-placed section behind, a retry would make a second one
+        _remove_section(section, mark)
+        drawing.commit_changes()
+        raise
+
+    section_key = section.view_key
+    frame = section.frame_box
+    overlaps = [v.view_key for v in handler.get_drawing_views() if not v.is_sheet and v.view_key != section_key and v.frame_box.overlaps(frame)]
+    sheet_width, sheet_height = drawing.sheet_size
+    warnings = [note] if note else []
+    if not moved:
+        warnings.append("Could not move the section view into place, move it with `move_view`")
+    if overlaps:
+        warnings.append(f"The section view overlaps views {overlaps}")
+    if sticks_out(frame, BBox(0.0, 0.0, sheet_width, sheet_height)):
+        warnings.append(f"The section view sticks out of the {sheet_width:g} x {sheet_height:g} mm sheet, move it with `move_view`")
+    logger.info("create_section_view: section '%s' cut from view '%s' through part %s", section.name, view_key, part_guid)
+    return ToolResult(
+        structured_content={
+            "status": "warning" if warnings else "success",
+            "section_view_key": section_key,
+            "section_name": section.name,
+            "parent_view_key": view_key,
+            "part": _describe_model_object(part_guid, part),
+            "cut": cut,
+            "direction": look,
+            "anchor": anchor,
+            "offset": offset,
+            "depth": depth,
+            "view_settings": view_settings,
+            "mark_settings": mark_settings,
+            "mark_points_in_view": {"left": [round(c, 1) for c in left], "right": [round(c, 1) for c in right]},
+            "frame_on_sheet": [round(c, 1) for c in frame],
+            "warnings": warnings,
+        }
+    )
+
+
+def _place_section(handler: TeklaDrawingHandler, section: TeklaDrawingView, mark: Any, parent: TeklaDrawingView, group: list[BBox], cut: SectionCut, look: SectionDirection) -> bool:
+    """
+    Move a new section view next to its group, or beside its parent when it has none.
+
+    Tekla puts the new view at the parent's origin. Views in the way push it further out.
+
+    Args:
+        handler: Drawing handler of the active drawing
+        section: The new section view
+        mark: Its section mark in the parent view
+        parent: View the section was cut from
+        group: Sheet boxes of the parent's other sections with the same orientation
+        cut: Orientation of the cut
+        look: Way the section arrows point
+
+    Returns:
+        True if every move was accepted
+    """
+    if group:
+        (dx, dy), side = join_section_group(section.frame_box, group, parent.frame_box, cut, SECTION_VIEW_GAP)
+    else:
+        dx, dy = beside_offset(parent.frame_box, section.frame_box, look, SECTION_VIEW_GAP)
+        side = look
+    ox, oy = section.view.Origin.X, section.view.Origin.Y
+    section.origin = (ox + dx, oy + dy)
+    # A column of horizontal sections is left-aligned with the group, not in projection
+    alignment = compute_section_alignment(section, parent, mark) if not group or cut == "vertical" else None
+    if alignment is not None:
+        axis, delta = alignment
+        ox, oy = section.view.Origin.X, section.view.Origin.Y
+        section.origin = (ox + delta, oy) if axis == "x" else (ox, oy + delta)
+    # The frame box follows the origin only after Modify()
+    moved = section.modify()
+
+    others = [v.frame_box for v in handler.get_drawing_views() if not v.is_sheet and v.view_key not in (section.view_key, parent.view_key)]
+    dx, dy = push_clear(section.frame_box, others, side, SECTION_VIEW_GAP)
+    if dx or dy:
+        ox, oy = section.view.Origin.X, section.view.Origin.Y
+        section.origin = (ox + dx, oy + dy)
+        moved = section.modify() and moved
+    return moved
+
+
+def _remove_section(section: TeklaDrawingView, mark: Any) -> None:
+    """
+    Delete a section view and its mark, ignoring parts that are already gone.
+
+    Args:
+        section: Section view to delete
+        mark: Its section mark
+    """
+    for remove in (section.delete, mark.Delete):
+        try:
+            remove()
+        except Exception as e:
+            logger.warning("create_section_view: cleanup failed: %s", e)
 
 
 @drawings_provider.tool(tags={"drawings"}, annotations={"readOnlyHint": False, "destructiveHint": True})

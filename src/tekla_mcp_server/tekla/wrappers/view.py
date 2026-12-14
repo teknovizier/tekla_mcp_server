@@ -4,7 +4,8 @@ Module for Tekla Drawing View wrappers.
 
 from typing import Any, overload
 
-from tekla_mcp_server.tekla.loader import SystemType, SystemArray, DrawingView, DrawingObject, SectionMark, BindingFlags, Point
+from tekla_mcp_server.geometry import BBox, points_reach_box
+from tekla_mcp_server.tekla.loader import SystemType, SystemArray, DrawingView, DrawingObject, SectionMark, SectionMarkBase, BindingFlags, MatrixFactory, Point
 from tekla_mcp_server.init import logger
 
 
@@ -316,6 +317,93 @@ class TeklaDrawingView:
             if name:
                 result.append((name, obj))
         return result
+
+    @property
+    def frame_box(self) -> BBox:
+        """
+        Visible view frame on the sheet (mm), unrounded.
+        """
+        aabb = self._view.GetAxisAlignedBoundingBox()
+        return BBox(aabb.MinPoint.X, aabb.MinPoint.Y, aabb.MaxPoint.X, aabb.MaxPoint.Y)
+
+    def to_view_coords(self, point: Point) -> tuple[float, float]:
+        """
+        Convert a global model point to this view's 2D coordinates.
+
+        These are the coordinates of the objects placed in the view, such as section
+        mark points, in model mm and not scaled to the sheet.
+
+        Args:
+            point: Point in global model coordinates
+
+        Returns:
+            (x, y) in the view's coordinate system
+        """
+        local = MatrixFactory.ToCoordinateSystem(self._view.ViewCoordinateSystem).Transform(point)
+        return (local.X, local.Y)
+
+    @property
+    def restriction_box(self) -> BBox:
+        """
+        Part of the model the view shows, in its own coordinates (model mm), without depth.
+        """
+        box = self._view.RestrictionBox
+        return BBox(box.MinPoint.X, box.MinPoint.Y, box.MaxPoint.X, box.MaxPoint.Y)
+
+    def shows(self, points: list[Point]) -> bool:
+        """
+        Check whether the box around global model points reaches into the view's restriction box.
+
+        Args:
+            points: Points in global model coordinates
+
+        Returns:
+            True if some of that box lies inside the view's depth and extent
+        """
+        to_view = MatrixFactory.ToCoordinateSystem(self._view.ViewCoordinateSystem)
+        local = [to_view.Transform(p) for p in points]
+        box = self._view.RestrictionBox
+        lo, hi = box.MinPoint, box.MaxPoint
+        return points_reach_box([(p.X, p.Y, p.Z) for p in local], (lo.X, lo.Y, lo.Z), (hi.X, hi.Y, hi.Z))
+
+    def create_section(
+        self, left: tuple[float, float], right: tuple[float, float], depth_up: float, depth_down: float, view_settings: str, mark_settings: str
+    ) -> tuple["TeklaDrawingView", SectionMark]:
+        """
+        Cut a section view from this view.
+
+        Tekla places the new view at this view's origin, the caller moves it.
+        Settings names are not checked here: Tekla loads blank defaults for an unknown name.
+
+        Args:
+            left: Left point of the section mark in this view's coordinates
+            right: Right point of the section mark in this view's coordinates
+            depth_up: Depth on the side the section looks to (mm)
+            depth_down: Depth on the other side (mm)
+            view_settings: Saved section view settings name ('.vi' file)
+            mark_settings: Saved section mark settings name ('.cs' file)
+
+        Returns:
+            (section_view, section_mark)
+
+        Raises:
+            RuntimeError: If Tekla refuses to create the section
+        """
+        ok, section_view, section_mark = DrawingView.CreateSectionView(
+            self._view,
+            Point(left[0], left[1], 0),
+            Point(right[0], right[1], 0),
+            Point(self._view.Origin),
+            depth_up,
+            depth_down,
+            DrawingView.ViewAttributes(view_settings),
+            SectionMarkBase.SectionMarkAttributes(mark_settings),
+            None,
+            None,
+        )
+        if not ok or section_view is None:
+            raise RuntimeError(f"Tekla could not create the section view in view '{self.view_key}'")
+        return TeklaDrawingView(section_view), section_mark
 
     def to_dict(self, sheet_number: int | None = None) -> dict[str, Any]:
         """

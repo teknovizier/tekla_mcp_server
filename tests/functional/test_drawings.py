@@ -20,6 +20,7 @@ from tekla_mcp_server.providers.drawings_provider import (
     check_drawing_collisions,
     check_for_unmarked_objects,
     close_drawing,
+    create_section_view,
     delete_clouds,
     delete_views,
     export_drawings,
@@ -847,6 +848,63 @@ class TestGetViewObjects:
         assert sc["returned_count"] <= 1
         assert sc["has_more"] is True
         close_drawing(save=False)
+
+
+class TestCreateSectionView:
+    """Tests for create_section_view (cast unit drawing, closed without saving)."""
+
+    @pytest.fixture(autouse=True)
+    def ensure_no_open_drawing(self):
+        """Close any open drawing before and after each test, dropping the new sections."""
+        handler = TeklaDrawingHandler()
+        if handler.get_active_drawing() is not None:
+            handler.close_active_drawing()
+        yield
+        if handler.get_active_drawing() is not None:
+            close_drawing(save=False)
+
+    @staticmethod
+    def _front_view_and_main_part(cu_mark):
+        """Open the drawing and return its first front view key and that view's main part GUID."""
+        open_drawing(mark=cu_mark)
+        views = get_drawing_views().structured_content["views"]
+        key = next((v["view_key"] for v in views if v["view_type"] == "FrontView"), None)
+        if key is None:
+            pytest.skip("No front view in cast unit drawing")
+        objects = get_view_objects(view_key=key, limit=1000).structured_content["objects"]
+        mains = [o["guid"] for o in objects if o.get("is_main_part")]
+        if not mains:
+            pytest.skip("No main part in the front view")
+        return key, mains[0]
+
+    def test_no_open_drawing(self):
+        """Cutting a section when no drawing is open raises an error."""
+        result = create_section_view(view_key="dummy", part_guid="dummy", cut="vertical")
+        assert result.structured_content["status"] == "error"
+
+    def test_one_main_part_per_cast_unit(self, cu_mark):
+        """A cast unit front view flags exactly one main part, not its embedded sub-assemblies."""
+        key, _ = self._front_view_and_main_part(cu_mark)
+        objects = get_view_objects(view_key=key, limit=1000).structured_content["objects"]
+        assert sum(1 for o in objects if o.get("is_main_part")) == 1
+
+    @pytest.mark.parametrize("cut", ["vertical", "horizontal"])
+    def test_creates_a_section_view(self, cu_mark, cut):
+        """A section through the main part becomes a new section view of the drawing."""
+        key, part = self._front_view_and_main_part(cu_mark)
+        sc = create_section_view(view_key=key, part_guid=part, cut=cut).structured_content
+        assert sc["status"] in ("success", "warning"), sc
+        assert sc["direction"] == ("right" if cut == "vertical" else "down")
+        keys = [v["view_key"] for v in get_drawing_views().structured_content["views"]]
+        assert sc["section_view_key"] in keys
+
+    def test_offset_outside_the_part_is_refused(self, cu_mark):
+        """An offset longer than the part creates nothing."""
+        key, part = self._front_view_and_main_part(cu_mark)
+        before = len(get_drawing_views().structured_content["views"])
+        sc = create_section_view(view_key=key, part_guid=part, cut="vertical", offset=1_000_000.0).structured_content
+        assert sc["status"] == "error"
+        assert len(get_drawing_views().structured_content["views"]) == before
 
     def test_embedded_detail_shape(self, cu_mark):
         """When an embedded detail is present, parts carry guid+element_type and part_count matches."""

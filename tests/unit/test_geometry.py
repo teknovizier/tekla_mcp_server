@@ -8,20 +8,30 @@ import numpy as np
 import pytest
 
 from tekla_mcp_server.geometry import (
+    SECTION_LOOK,
+    BBox,
     OrientedBox,
     aabb,
     aabb_gap,
     angle_label,
     axis_overlap,
+    beside_offset,
     box_gap,
     box_sample_points,
+    join_section_group,
+    points_reach_box,
     orientation,
     polyline_sample_points,
+    push_clear,
+    resolve_section_direction,
     ranked_axes,
     relation,
     search_extents,
+    section_cut_at,
+    section_cut_points,
     segment_distances,
     smaller_box,
+    sticks_out,
     sides,
 )
 
@@ -391,3 +401,225 @@ class TestSmallerBox:
         a = _box((0, 0, 0), (10, 10, 10))
         b = _box((0, 0, 0), (10, 10, 10))
         assert smaller_box(a, b) is a
+
+
+class TestSectionCutAt:
+    # Real solid of a test wall in its front view: a 30 mm end cut moves the far edge to -5460
+    WALL = BBox(-5460.0, -1590.0, 120.0, 1590.0)
+    START = (120.0, -1590.0)
+    END = (-5490.0, -1590.0)
+
+    @pytest.mark.parametrize(
+        ("direction", "anchor", "offset", "expected"),
+        [
+            ("right", "start", 0.0, (120.0, 0.0)),
+            ("right", "start", 300.0, (-180.0, 0.0)),
+            ("left", "end", 300.0, (-5160.0, 0.0)),
+            ("down", "start", 300.0, (-2670.0, -1290.0)),
+            ("up", "end", 300.0, (-2670.0, 1290.0)),
+        ],
+    )
+    def test_measures_from_real_edges(self, direction, anchor, offset, expected):
+        point, note = section_cut_at(self.START, self.END, self.WALL, direction, anchor, offset)
+        assert point == pytest.approx(expected)
+        assert note is None
+
+    def test_part_along_the_axis_uses_its_run(self):
+        # The start point sits nearer the high edge, but the part runs upward from it
+        box = BBox(0.0, 0.0, 100.0, 1000.0)
+        point, _ = section_cut_at((50.0, 900.0), (50.0, 2000.0), box, "down", "start", 0.0)
+        assert point == pytest.approx((50.0, 0.0))
+
+    def test_start_in_the_middle_counts_from_the_low_edge_with_a_note(self):
+        point, note = section_cut_at((0.0, 0.0), (5.0, 0.0), BBox(-10.0, -10.0, 10.0, 10.0), "up", "start", 2.0)
+        assert point == pytest.approx((0.0, -8.0))
+        assert note is not None
+
+    def test_no_start_point_counts_from_the_low_edge_with_a_note(self):
+        point, note = section_cut_at(None, None, self.WALL, "right", "end", 0.0)
+        assert point == pytest.approx((120.0, 0.0))
+        assert note is not None
+
+    @pytest.mark.parametrize("offset", [-1.0, 5580.1])
+    def test_offset_outside_the_part_raises(self, offset):
+        with pytest.raises(ValueError):
+            section_cut_at(self.START, self.END, self.WALL, "right", "start", offset)
+
+
+class TestSectionCutPoints:
+    PANEL = BBox(-5490.0, -1590.0, 120.0, 1590.0)
+
+    def test_right_matches_live_tekla_mark(self):
+        # Measured on a real cast unit drawing: this cut made a section looking right
+        left, right = section_cut_points((120.0, -1590.0), "right", self.PANEL, 150.0)
+        assert left == (120.0, 1740.0)
+        assert right == (120.0, -1740.0)
+
+    def test_down_matches_existing_mark_order(self):
+        # Existing mark '2' runs from high X to low X and looks down
+        left, right = section_cut_points((0.0, 0.0), "down", self.PANEL, 0.0)
+        assert left[0] > right[0]
+        assert left[1] == right[1] == 0.0
+
+    @pytest.mark.parametrize("direction", ["left", "right", "up", "down"])
+    def test_look_is_left_to_right_turned_counter_clockwise(self, direction):
+        left, right = section_cut_points((100.0, 200.0), direction, self.PANEL, 150.0)
+        dx, dy = right[0] - left[0], right[1] - left[1]
+        length = math.hypot(dx, dy)
+        assert (-dy / length, dx / length) == pytest.approx(SECTION_LOOK[direction])
+
+    @pytest.mark.parametrize("direction", ["left", "right"])
+    def test_vertical_cut_spans_part_and_margin(self, direction):
+        left, right = section_cut_points((100.0, 200.0), direction, self.PANEL, 150.0)
+        assert left[0] == right[0] == 100.0
+        assert sorted((left[1], right[1])) == [-1740.0, 1740.0]
+
+    @pytest.mark.parametrize("direction", ["up", "down"])
+    def test_horizontal_cut_spans_part_and_margin(self, direction):
+        left, right = section_cut_points((100.0, 200.0), direction, self.PANEL, 150.0)
+        assert left[1] == right[1] == 200.0
+        assert sorted((left[0], right[0])) == [-5640.0, 270.0]
+
+
+class TestBesideOffset:
+    PARENT = BBox(0.0, 0.0, 100.0, 50.0)
+    CHILD = BBox(500.0, 500.0, 520.0, 560.0)
+
+    @pytest.mark.parametrize(
+        ("direction", "expected"),
+        [
+            ("right", BBox(110.0, 500.0, 130.0, 560.0)),
+            ("left", BBox(-30.0, 500.0, -10.0, 560.0)),
+            ("up", BBox(500.0, 60.0, 520.0, 120.0)),
+            ("down", BBox(500.0, -70.0, 520.0, -10.0)),
+        ],
+    )
+    def test_moves_only_the_direction_axis(self, direction, expected):
+        dx, dy = beside_offset(self.PARENT, self.CHILD, direction, 10.0)
+        moved = BBox(self.CHILD.xmin + dx, self.CHILD.ymin + dy, self.CHILD.xmax + dx, self.CHILD.ymax + dy)
+        assert moved == pytest.approx(expected)
+
+
+class TestResolveSectionDirection:
+    @pytest.mark.parametrize(("cut", "expected"), [("vertical", "right"), ("horizontal", "down")])
+    def test_default_side(self, cut, expected):
+        assert resolve_section_direction(cut, None) == expected
+
+    @pytest.mark.parametrize(("cut", "direction"), [("vertical", "left"), ("horizontal", "up")])
+    def test_override_kept(self, cut, direction):
+        assert resolve_section_direction(cut, direction) == direction
+
+    @pytest.mark.parametrize(("cut", "direction"), [("vertical", "up"), ("horizontal", "right")])
+    def test_direction_must_fit_cut(self, cut, direction):
+        with pytest.raises(ValueError):
+            resolve_section_direction(cut, direction)
+
+
+class TestPushClear:
+    CHILD = BBox(110.0, 0.0, 130.0, 50.0)
+
+    def test_free_spot_stays(self):
+        assert push_clear(self.CHILD, [BBox(0.0, 100.0, 50.0, 150.0)], "right", 10.0) == (0.0, 0.0)
+
+    def test_moves_past_earlier_section(self):
+        # A section already sits where the new one landed, so the new one goes past it
+        assert push_clear(self.CHILD, [BBox(110.0, 0.0, 130.0, 50.0)], "right", 10.0) == pytest.approx((30.0, 0.0))
+
+    def test_moves_past_a_chain(self):
+        others = [BBox(110.0, 0.0, 130.0, 50.0), BBox(140.0, 0.0, 170.0, 50.0)]
+        assert push_clear(self.CHILD, others, "right", 10.0) == pytest.approx((70.0, 0.0))
+
+    def test_moves_down(self):
+        child = BBox(0.0, -60.0, 100.0, -10.0)
+        assert push_clear(child, [BBox(0.0, -60.0, 100.0, -10.0)], "down", 10.0) == pytest.approx((0.0, -60.0))
+
+
+class TestJoinSectionGroup:
+    # Layout measured on a real cast unit drawing: Tekla put its sections well to the right of the front view
+    FRONT = BBox(-430.4, 952.7, -66.4, 1197.7)
+
+    def test_vertical_joins_the_row_on_its_side(self):
+        child = BBox(-56.4, 984.0, 2.8, 1205.3)
+        (dx, dy), side = join_section_group(child, [BBox(231.5, 1117.6, 289.6, 1179.4)], self.FRONT, "vertical", 10.0)
+        assert side == "right"
+        assert (child.xmin + dx, dy) == pytest.approx((299.6, 0.0))
+
+    def test_vertical_group_on_the_left(self):
+        child = BBox(0.0, 0.0, 50.0, 100.0)
+        (dx, _), side = join_section_group(child, [BBox(-700.0, 0.0, -650.0, 100.0)], self.FRONT, "vertical", 10.0)
+        assert side == "left"
+        assert child.xmax + dx == pytest.approx(-710.0)
+
+    def test_horizontal_stacks_below_the_lowest(self):
+        child = BBox(-394.5, 876.6, -70.3, 942.7)
+        group = [BBox(136.0, 1032.0, 423.0, 1055.8), BBox(-2.3, 839.9, 287.9, 870.9)]
+        (dx, dy), side = join_section_group(child, group, self.FRONT, "horizontal", 10.0)
+        assert side == "down"
+        assert (child.xmin + dx, child.ymax + dy) == pytest.approx((-2.3, 829.9))
+
+    def test_horizontal_above_stacks_upward(self):
+        child = BBox(0.0, 0.0, 100.0, 30.0)
+        group = [BBox(-400.0, 1250.0, -100.0, 1280.0), BBox(-380.0, 1300.0, -90.0, 1330.0)]
+        (dx, dy), side = join_section_group(child, group, self.FRONT, "horizontal", 10.0)
+        assert side == "up"
+        assert (child.xmin + dx, child.ymin + dy) == pytest.approx((-380.0, 1340.0))
+
+
+class TestAlignedWith:
+    def test_same_axes(self):
+        assert _box((0, 0, 0), (1, 1, 1)).aligned_with(X, Y)
+
+    def test_swapped_and_flipped_axes(self):
+        # A front view looks along the box: view X is box Y, view Y is box Z
+        assert _box((0, 0, 0), (1, 1, 1)).aligned_with((0.0, -1.0, 0.0), (0.0, 0.0, 1.0))
+
+    def test_rotated_in_plan(self):
+        axis_x, axis_y = _plan_axes(30.0)
+        assert not _box((0, 0, 0), (1, 1, 1), axis_x=axis_x, axis_y=axis_y).aligned_with(X, Y)
+
+    def test_within_tolerance(self):
+        axis_x, axis_y = _plan_axes(0.001)
+        assert _box((0, 0, 0), (1, 1, 1), axis_x=axis_x, axis_y=axis_y).aligned_with(X, Y)
+
+    def test_small_skew_is_not_aligned(self):
+        # 0.5 degrees would move the cut about 2 mm on a 200 mm wall, so the vertices must be read
+        axis_x, axis_y = _plan_axes(0.5)
+        assert not _box((0, 0, 0), (1, 1, 1), axis_x=axis_x, axis_y=axis_y).aligned_with(X, Y)
+
+
+class TestPointsReachBox:
+    BOX = ((0.0, 0.0, -500.0), (1000.0, 1000.0, 500.0))
+
+    @pytest.mark.parametrize(
+        "points, expected",
+        [
+            ([(100, 100, 0), (200, 200, 100)], True),
+            # Larger than the box on every side
+            ([(-50, -50, -900), (2000, 2000, 900)], True),
+            # Beside the box in plan
+            ([(1200, 100, 0), (1500, 200, 0)], False),
+            # Right extent but behind the view depth
+            ([(100, 100, 600), (200, 200, 900)], False),
+            # Touching the edge only
+            ([(1000, 100, 0), (1100, 200, 0)], False),
+        ],
+    )
+    def test_overlap(self, points, expected):
+        assert points_reach_box(points, *self.BOX) is expected
+
+
+class TestSticksOut:
+    SHEET = BBox(0.0, 0.0, 420.0, 1188.0)
+
+    @pytest.mark.parametrize(
+        "frame, expected",
+        [
+            (BBox(10.0, 10.0, 400.0, 1100.0), False),
+            (BBox(0.0, 0.0, 420.0, 1188.0), False),
+            # Measured: a section pushed past the right edge of an A-size sheet
+            (BBox(433.0, 1010.5, 458.9, 1151.5), True),
+            (BBox(-5.0, 500.0, 50.0, 600.0), True),
+        ],
+    )
+    def test_frame_on_sheet(self, frame, expected):
+        assert sticks_out(frame, self.SHEET) is expected

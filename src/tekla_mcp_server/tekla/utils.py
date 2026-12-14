@@ -650,6 +650,32 @@ def get_oriented_box(part: TeklaPart, work_plane_handler: Any) -> OrientedBox | 
     return smaller_box(own_box, global_box)
 
 
+def get_solid_vertices(part: TeklaPart) -> list[Point]:
+    """
+    Return every vertex of a part's solid with all cuts and fittings applied.
+
+    Must run in the global work plane (`WorkPlaneScope`), so the points are global.
+
+    Args:
+        part: Part to read
+
+    Returns:
+        Vertex points of all face loops, empty when the part has no solid
+    """
+    solid = part.get_solid()
+    if solid is None:
+        return []
+    vertices: list[Point] = []
+    faces = solid.GetFaceEnumerator()
+    while faces.MoveNext():
+        loops = faces.Current.GetLoopEnumerator()
+        while loops.MoveNext():
+            points = loops.Current.GetVertexEnumerator()
+            while points.MoveNext():
+                vertices.append(Point(points.Current))
+    return vertices
+
+
 def iterate_boolean_parts(model_object: ModelObject, types: tuple[type, ...] = (BooleanPart,)) -> list[ModelObject]:
     """
     Iterate over boolean parts attached to a model object.

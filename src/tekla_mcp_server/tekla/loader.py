@@ -19,7 +19,7 @@ from System.Reflection import BindingFlags
 from System.Collections import ArrayList, Hashtable
 from System.Collections.Generic import Dictionary, List
 from Tekla.Structures import Identifier, TeklaStructuresDatabaseTypeEnum, PositionTypeEnum, DetailTypeEnum, AutoDirectionTypeEnum, TeklaStructuresInfo, TeklaStructuresSettings
-from Tekla.Structures.Geometry3d import AABB, CoordinateSystem, Point, Vector, LineSegment
+from Tekla.Structures.Geometry3d import AABB, CoordinateSystem, MatrixFactory, Point, Vector, LineSegment
 from Tekla.Structures.Model import (
     Model,
     ModelObject,
@@ -175,6 +175,7 @@ __all__ = [
     "TeklaStructuresInfo",
     "TeklaStructuresSettings",
     "AABB",
+    "MatrixFactory",
     "Point",
     "Vector",
     "LineSegment",

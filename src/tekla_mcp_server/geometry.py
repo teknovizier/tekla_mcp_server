@@ -224,6 +224,227 @@ class Segment(tuple):
         return tuple.__new__(cls, ((x0, y0), (x1, y1)))
 
 
+# Section cuts in a drawing view, all values in view coordinates (model mm)
+
+SectionDirection = Literal["left", "right", "up", "down"]
+
+# Unit vector a section looks along, which is also the way its arrows point
+SECTION_LOOK: dict[str, tuple[float, float]] = {"right": (1.0, 0.0), "left": (-1.0, 0.0), "up": (0.0, 1.0), "down": (0.0, -1.0)}
+
+SectionCut = Literal["vertical", "horizontal"]
+
+# Default arrow side per cut, matching the sections Tekla creates automatically in precast drawings
+DEFAULT_SECTION_DIRECTION: dict[str, SectionDirection] = {"vertical": "right", "horizontal": "down"}
+
+
+def resolve_section_direction(cut: SectionCut, direction: SectionDirection | None) -> SectionDirection:
+    """
+    Return the arrow direction for a cut, the default side when none is given.
+
+    Args:
+        cut: Orientation of the cut line in the view
+        direction: Arrow direction asked for, or None for the default
+
+    Returns:
+        The arrow direction
+
+    Raises:
+        ValueError: If `direction` does not fit `cut`, such as 'up' for a vertical cut
+    """
+    if direction is None:
+        return DEFAULT_SECTION_DIRECTION[cut]
+    if (SECTION_LOOK[direction][0] != 0) != (cut == "vertical"):
+        raise ValueError(f"A {cut} cut cannot look '{direction}'. Use {'left or right' if cut == 'vertical' else 'up or down'}.")
+    return direction
+
+
+def section_cut_at(
+    start: tuple[float, float] | None, end: tuple[float, float] | None, extent: BBox, direction: SectionDirection, anchor: Literal["start", "end"], offset: float
+) -> tuple[tuple[float, float], str | None]:
+    """
+    Return a point the section cut passes through, measured from a real edge of the part.
+
+    The cut moves along X for a vertical cut and along Y for a horizontal one. On that axis
+    the part's projected outline has two edges. When the part runs mostly along that axis,
+    the start edge is the one on the start point's side. Otherwise it is the edge nearer the
+    start point. A part with no start and end point, or one whose start point lies midway,
+    counts from the left or bottom edge and gets a note saying so. `offset` goes inward.
+
+    Args:
+        start: Part start point in the view, None for a part without one
+        end: Part end point in the view, None for a part without one
+        extent: Projected outline of the part's real solid in the view
+        direction: Way the section arrows point
+        anchor: Edge to measure from, the start or the end of the part
+        offset: Distance inward from that edge
+
+    Returns:
+        (a point on the cut line, note when the start edge was a guess or None)
+
+    Raises:
+        ValueError: If `offset` is negative or puts the cut outside the part
+    """
+    axis = 0 if SECTION_LOOK[direction][0] != 0 else 1
+    low, high = (extent.xmin, extent.xmax) if axis == 0 else (extent.ymin, extent.ymax)
+    if offset < 0 or offset > high - low:
+        raise ValueError(f"Offset {offset} is outside the part, which is {high - low:.1f} mm across the cut")
+    note = None
+    if start is None or end is None:
+        start_is_low = True
+        note = "The part has no start and end point, so 'start' is its left or bottom edge"
+    elif abs(end[axis] - start[axis]) > abs(end[1 - axis] - start[1 - axis]):
+        start_is_low = end[axis] > start[axis]
+    else:
+        to_low, to_high = abs(start[axis] - low), abs(start[axis] - high)
+        start_is_low = to_low <= to_high
+        if abs(to_low - to_high) <= EPSILON:
+            note = "The part's start point is midway between its edges across this cut, so 'start' is its left or bottom edge"
+    from_low = start_is_low == (anchor == "start")
+    position = low + offset if from_low else high - offset
+    return ((position, extent.cy) if axis == 0 else (extent.cx, position)), note
+
+
+def section_cut_points(anchor: tuple[float, float], direction: SectionDirection, extent: BBox, margin: float) -> tuple[tuple[float, float], tuple[float, float]]:
+    """
+    Return the left and right points of a section mark through `anchor`.
+
+    The cut line runs perpendicular to `direction` across the whole `extent` plus
+    `margin` on both ends. Tekla looks along the left-to-right line turned 90 degrees
+    counter-clockwise, so the points are ordered to make the arrows point to `direction`.
+
+    Args:
+        anchor: Point the cut passes through
+        direction: Way the section looks and its arrows point
+        extent: Box the cut line must cross, usually the part in the view
+        margin: Length the line sticks out past `extent` on each end
+
+    Returns:
+        (left_point, right_point) for `View.CreateSectionView`
+    """
+    look_x, look_y = SECTION_LOOK[direction]
+    if look_x:
+        # Vertical cut. Looking right puts the left point on top
+        top, bottom = (anchor[0], extent.ymax + margin), (anchor[0], extent.ymin - margin)
+        return (top, bottom) if look_x > 0 else (bottom, top)
+    # Horizontal cut. Looking up puts the left point on the left
+    west, east = (extent.xmin - margin, anchor[1]), (extent.xmax + margin, anchor[1])
+    return (west, east) if look_y > 0 else (east, west)
+
+
+def beside_offset(parent: BBox, child: BBox, direction: SectionDirection, gap: float) -> tuple[float, float]:
+    """
+    Return the shift that puts `child` next to `parent` on the `direction` side.
+
+    Only the axis of `direction` moves. The other axis is left for projection alignment.
+
+    Args:
+        parent: Sheet box of the view the section was cut from
+        child: Sheet box of the section view
+        direction: Side to place the section on
+        gap: Space between the two boxes
+
+    Returns:
+        (dx, dy) to add to the child view's origin
+    """
+    if direction == "right":
+        return (parent.xmax + gap - child.xmin, 0.0)
+    if direction == "left":
+        return (parent.xmin - gap - child.xmax, 0.0)
+    if direction == "up":
+        return (0.0, parent.ymax + gap - child.ymin)
+    return (0.0, parent.ymin - gap - child.ymax)
+
+
+def push_clear(child: BBox, others: Sequence[BBox], direction: SectionDirection, gap: float) -> tuple[float, float]:
+    """
+    Return the shift that moves `child` outward on the `direction` side until it overlaps none of `others`.
+
+    The child only moves away from the parent, past each box it hits, so the walk ends.
+
+    Args:
+        child: Sheet box of the new section view, already beside its parent
+        others: Sheet boxes of the other views on the sheet
+        direction: Side the child sits on, the way it moves
+        gap: Space to leave after a box it moves past
+
+    Returns:
+        (dx, dy) to add to the child view's origin
+    """
+    dx = dy = 0.0
+    while True:
+        box = BBox(child.xmin + dx, child.ymin + dy, child.xmax + dx, child.ymax + dy)
+        hit = next((o for o in others if box.overlaps(o)), None)
+        if hit is None:
+            return (dx, dy)
+        step = beside_offset(hit, box, direction, gap)
+        dx, dy = dx + step[0], dy + step[1]
+
+
+def join_section_group(child: BBox, group: Sequence[BBox], parent: BBox, cut: SectionCut, gap: float) -> tuple[tuple[float, float], SectionDirection]:
+    """
+    Return the shift that puts a new section view next to the sections already cut from the same view.
+
+    Vertical sections are tall, so they line up in a row on the side of the parent the group is on,
+    and only X moves (projection alignment keeps Y). Horizontal sections are flat, so they stack in
+    a column on the side of the parent the group is on, after its outermost view and left-aligned with it.
+
+    Args:
+        child: Sheet box of the new section view
+        group: Sheet boxes of the existing sections with the same cut orientation, not empty
+        parent: Sheet box of the view they were cut from
+        cut: Orientation of the cut, the same for the whole group
+        gap: Space between views
+
+    Returns:
+        ((dx, dy) to add to the child view's origin, side the group grows to)
+    """
+    union = group[0]
+    for box in group[1:]:
+        union = union.union(box)
+    if cut == "vertical":
+        side: SectionDirection = "right" if union.cx >= parent.cx else "left"
+        dx, _ = beside_offset(union, child, side, gap)
+        return ((dx, 0.0), side)
+    if union.cy <= parent.cy:
+        side = "down"
+        outer = min(group, key=lambda b: b.ymin)
+    else:
+        side = "up"
+        outer = max(group, key=lambda b: b.ymax)
+    _, dy = beside_offset(union, child, side, gap)
+    return ((outer.xmin - child.xmin, dy), side)
+
+
+def sticks_out(inner: BBox, outer: BBox) -> bool:
+    """
+    Check whether a box reaches past any side of another, such as a view past the sheet.
+
+    Args:
+        inner: Box that should fit
+        outer: Box it should fit in
+
+    Returns:
+        True if `inner` is not fully inside `outer`
+    """
+    return inner.xmin < outer.xmin or inner.ymin < outer.ymin or inner.xmax > outer.xmax or inner.ymax > outer.ymax
+
+
+def points_reach_box(points: npt.ArrayLike, box_min: npt.ArrayLike, box_max: npt.ArrayLike) -> bool:
+    """
+    Check whether the bounding box of 3D points overlaps another axis-aligned box.
+
+    Args:
+        points: Points, shape (n, 3)
+        box_min: Minimum corner of the box
+        box_max: Maximum corner of the box
+
+    Returns:
+        True if the boxes overlap on every axis, touching does not count
+    """
+    pts = np.asarray(points, dtype=float).reshape(-1, 3)
+    return bool(np.all(pts.min(axis=0) < np.asarray(box_max, dtype=float)) and np.all(pts.max(axis=0) > np.asarray(box_min, dtype=float)))
+
+
 # 3D: oriented boxes for the model, all values in global mm
 
 FloatArray = npt.NDArray[np.float64]
@@ -279,6 +500,28 @@ class OrientedBox:
         axes = np.array([x, y, np.cross(x, y)])
         lo, hi = np.asarray(local_min, dtype=float), np.asarray(local_max, dtype=float)
         return cls(center=np.asarray(origin, dtype=float) + (lo + hi) / 2 @ axes, axes=axes, half=(hi - lo) / 2)
+
+    def aligned_with(self, axis_x: npt.ArrayLike, axis_y: npt.ArrayLike, tolerance: float = EPSILON) -> bool:
+        """
+        Check whether every box axis is parallel to one axis of another coordinate system.
+
+        Then the box projected into that system is exactly as tight as the solid inside it.
+
+        Args:
+            axis_x: X axis of the other system, any length
+            axis_y: Y axis of the other system, any length
+            tolerance: Allowed sine of the angle between parallel axes
+
+        Returns:
+            True if the box is aligned with the system
+        """
+        x = np.asarray(axis_x, dtype=float)
+        y = np.asarray(axis_y, dtype=float)
+        x, y = x / np.linalg.norm(x), y / np.linalg.norm(y)
+        other = np.array([x, y, np.cross(x, y)])
+        # Each box axis must line up with one of the other axes, in either direction
+        cosines = np.clip(np.max(np.abs(self.axes @ other.T), axis=1), 0.0, 1.0)
+        return bool(np.all(np.sqrt(1.0 - cosines**2) <= tolerance))
 
     def corners(self) -> FloatArray:
         """
