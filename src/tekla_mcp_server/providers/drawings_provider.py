@@ -1272,6 +1272,8 @@ def get_view_objects(
     Returns model objects only, NOT annotations (use `get_view_annotations` instead).
     Embedded detail subassemblies are reported once rather than as separate parts.
     Parts carry `is_main_part`, true for the main part of their top assembly or cast unit.
+    Cuts (boolean cuts, fittings, cut planes, edge chamfers) are not drawing objects and are not listed.
+    For the cuts of the listed parts use `select_elements_by_guid` with their GUIDs, then `get_elements_cut_parts`.
     """
     handler = TeklaDrawingHandler()
     handler.require_active_drawing()
