@@ -54,6 +54,25 @@ You will need to update the JSON configuration with your own paths. Replace all 
 }
 ```
 
+If you run the server from a virtual environment, point `command` to its interpreter and set `PYTHONPATH` to the `src` folder:
+
+```json
+{
+  "mcpServers": {
+    "tekla-mcp": {
+      "command": "C:\\path\\to\\tekla_mcp_server\\.venv\\Scripts\\python.exe",
+      "args": ["C:\\path\\to\\tekla_mcp_server\\src\\tekla_mcp_server\\mcp_server.py"],
+      "env": {
+        "PYTHONPATH": "C:\\path\\to\\tekla_mcp_server\\src",
+        "TEKLA_MCP_LOG_LEVEL": "INFO",
+        "TEKLA_MCP_LOG_FILE_PATH": "C:\\path\\to\\mcp_server.log",
+        "TEKLA_MCP_CONFIG_DIR": "C:\\path\\to\\tekla_mcp_server\\config"
+      }
+    }
+  }
+}
+```
+
 If this does not work due to Tekla errors (`Trimble.Remoting.RemotingIOException: Cannot connect to remoting service`), run the mcp server in a separate cmd window:
 
 ```bash
@@ -74,8 +93,8 @@ In MCP configuration json file, put the following as the `mcpServers` section:
       "command": "npx",
       "args": [
         "-y",
-		    "mcp-remote",
-		    "http://localhost:9000/mcp"
+        "mcp-remote",
+        "http://localhost:9000/mcp"
       ],
       "env": {
         "TEKLA_MCP_LOG_LEVEL": "INFO",
