@@ -179,22 +179,20 @@ class TeklaDrawingHandler:
             marks: Drawing marks to look up, or None to use the Document Manager selection
 
         Returns:
-            The matching drawings
+            The matching drawings, none for an empty `marks` (never the selection)
 
         Raises:
-            ValueError: If nothing is found or selected, or if any requested mark has no drawing
+            ValueError: If nothing is selected, or if any requested mark has no drawing
         """
-        if marks is not None:
-            if not marks:
-                raise ValueError("No drawings found or selected")
-            result, missing = self.find_drawings_by_marks(marks)
-            # Refuse a partial match so a mistyped mark is never skipped silently
-            if missing:
-                raise ValueError(f"Drawing(s) not found: {missing}. Use `get_drawings` to list valid marks.")
-        else:
+        if marks is None:
             result = wrap_drawings(self._handler.GetDrawingSelector().GetSelected())
-        if not result:
-            raise ValueError("No drawings found or selected")
+            if not result:
+                raise ValueError("No drawings found or selected")
+            return result
+        result, missing = self.find_drawings_by_marks(marks) if marks else ([], [])
+        # Refuse a partial match so a mistyped mark is never skipped silently
+        if missing:
+            raise ValueError(f"Drawing(s) not found: {missing}. Use `get_drawings` to list valid marks.")
         return result
 
     def get_drawing_views(self, sheet: ContainerView | None = None) -> list[TeklaDrawingView]:

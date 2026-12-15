@@ -342,6 +342,61 @@ class TeklaDrawingView:
         local = MatrixFactory.ToCoordinateSystem(self._view.ViewCoordinateSystem).Transform(point)
         return (local.X, local.Y)
 
+    def from_view_coords(self, x: float, y: float) -> Point:
+        """
+        Convert a point in this view's 2D coordinates to a global model point.
+
+        Args:
+            x: X in the view's coordinate system (model mm)
+            y: Y in the view's coordinate system (model mm)
+
+        Returns:
+            The point in global model coordinates
+        """
+        return MatrixFactory.FromCoordinateSystem(self._view.ViewCoordinateSystem).Transform(Point(x, y, 0))
+
+    def to_sheet(self, x: float, y: float) -> tuple[float, float]:
+        """
+        Return where a point in this view's coordinates lands on the sheet, unrounded.
+
+        Args:
+            x: X in the view's coordinate system (model mm)
+            y: Y in the view's coordinate system (model mm)
+
+        Returns:
+            (x, y) on the sheet in mm
+        """
+        origin, scale = self._view.Origin, self.scale
+        return (origin.X + x / scale, origin.Y + y / scale)
+
+    def shift(self, dx: float, dy: float) -> bool:
+        """
+        Move the view on the sheet by an offset and apply it with `Modify()`.
+
+        Only the offset is added to the exact origin, so an axis with a zero offset
+        stays where it is. If `Modify()` fails, the old origin is put back.
+
+        Args:
+            dx: Offset in X (mm)
+            dy: Offset in Y (mm)
+
+        Returns:
+            Whether `Modify()` succeeded
+
+        Raises:
+            Exception: Whatever `Modify()` raises, after the old origin is put back
+        """
+        old = self._view.Origin
+        self._view.Origin = Point(old.X + dx, old.Y + dy, old.Z)
+        try:
+            ok = bool(self.modify())
+        except Exception:
+            self._view.Origin = Point(old.X, old.Y, old.Z)
+            raise
+        if not ok:
+            self._view.Origin = Point(old.X, old.Y, old.Z)
+        return ok
+
     @property
     def restriction_box(self) -> BBox:
         """

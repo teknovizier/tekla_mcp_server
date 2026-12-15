@@ -4,6 +4,7 @@ Drawing tools provider for Tekla MCP server.
 Uses LocalProvider for modular organization and callable decorator pattern.
 """
 
+import math
 import time
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
@@ -35,7 +36,7 @@ from tekla_mcp_server.models import (
     StringFilterOption,
     ViewAttributes,
 )
-from tekla_mcp_server.utils import mcp_handler, resolve_model_relative_dir
+from tekla_mcp_server.utils import flag_empty_scope, mcp_handler, resolve_model_relative_dir
 from tekla_mcp_server.drawing_export import (
     DWGSETTING_EXTENSION,
     PDF_PRINT_OPTIONS_EXTENSION,
@@ -55,6 +56,7 @@ from tekla_mcp_server.tekla.drawing_utils import (
     draw_cloud_bbox,
     color_for_issue_types,
     detect_section_parents,
+    find_section_mark_owners,
     compute_section_alignment,
     categorize_drawing_object,
     extract_annotation_content,
@@ -72,7 +74,19 @@ from tekla_mcp_server.dxf_operations import (
     AttachTargets,
     MARK_CLOUD_MARGIN,
 )
-from tekla_mcp_server.geometry import BBox, SectionCut, SectionDirection, beside_offset, join_section_group, push_clear, resolve_section_direction, section_cut_at, section_cut_points, sticks_out
+from tekla_mcp_server.geometry import (
+    BBox,
+    SectionCut,
+    SectionDirection,
+    beside_offset,
+    find_box_overlaps,
+    join_section_group,
+    push_clear,
+    resolve_section_direction,
+    section_cut_at,
+    section_cut_points,
+    sticks_out,
+)
 from tekla_mcp_server.tekla.wrappers.drawing import TeklaDrawing
 from tekla_mcp_server.tekla.wrappers.drawing_handler import TeklaDrawingHandler
 from tekla_mcp_server.tekla.wrappers.model import TeklaModel
@@ -423,41 +437,39 @@ def get_drawings(
 @drawings_provider.tool(tags={"drawings"}, annotations={"readOnlyHint": True, "destructiveHint": False})
 @mcp_handler(scope="tool")
 def get_drawings_properties(
-    marks: Annotated[list[str], Field(description="List of drawing marks to get properties for. Leave empty to use the currently selected drawings")] = [],
+    marks: Annotated[list[str] | None, Field(description="Drawing marks to read. Omit for the drawings selected in the Document Manager, empty for none")] = None,
 ) -> ToolResult:
     """
     Get properties of drawings by their marks.
 
-    If marks are empty, gets properties of currently selected drawings in Tekla.
     Marks that match no drawing are listed in `missing_marks` and the status is 'partial'.
     """
     handler = TeklaDrawingHandler()
     missing_marks: list[str] = []
-    if marks:
-        # Read-only, so return what was found instead of failing the whole call on one wrong mark
-        target_drawings, missing_marks = handler.find_drawings_by_marks(marks)
-        if not target_drawings:
-            raise ValueError(f"Drawing(s) not found: {missing_marks}. Use `get_drawings` to list valid marks.")
-    else:
+    if marks is None:
         target_drawings = handler.get_drawings_by_marks(None)
+    else:
+        # Read-only, so return what was found instead of failing the whole call on one wrong mark
+        target_drawings, missing_marks = handler.find_drawings_by_marks(marks) if marks else ([], [])
+        if missing_marks and not target_drawings:
+            raise ValueError(f"Drawing(s) not found: {missing_marks}. Use `get_drawings` to list valid marks.")
 
     drawings_data = [d.to_dict() for d in target_drawings]
     logger.info("Retrieved properties for %s drawings, %d marks not found", len(drawings_data), len(missing_marks))
 
-    return ToolResult(
-        structured_content={
-            "status": "partial" if missing_marks else "success",
-            "selected_count": len(drawings_data),
-            "drawings": drawings_data,
-            "missing_marks": missing_marks,
-        }
-    )
+    result: dict[str, Any] = {
+        "status": "partial" if missing_marks else "success",
+        "selected_count": len(drawings_data),
+        "drawings": drawings_data,
+        "missing_marks": missing_marks,
+    }
+    return ToolResult(structured_content=flag_empty_scope(result, marks, "No drawing marks given, nothing read"))
 
 
 @drawings_provider.tool(tags={"drawings"}, annotations={"readOnlyHint": False, "destructiveHint": True})
 @mcp_handler(scope="tool")
 def set_drawings_properties(
-    marks: Annotated[list[str], Field(description="List of drawing marks to update. Leave empty to update the currently selected drawings")] = [],
+    marks: Annotated[list[str] | None, Field(description="Drawing marks to update. Omit for the drawings selected in the Document Manager, empty for none")] = None,
     name: Annotated[str | None, Field(description="Drawing name")] = None,
     title1: Annotated[str | None, Field(description="First drawing title")] = None,
     title2: Annotated[str | None, Field(description="Second drawing title")] = None,
@@ -472,11 +484,11 @@ def set_drawings_properties(
     """
     Sets properties and user-defined attributes (UDAs) on drawings by their marks.
 
-    If marks are empty, updates the currently selected drawings in Tekla.
     Does not require any drawing to be open.
     """
     handler = TeklaDrawingHandler()
-    target_drawings = handler.get_drawings_by_marks(marks or None)
+    target_drawings = handler.get_drawings_by_marks(marks)
+    # Values to write, not a scope list: an empty dict writes no UDAs
     user_properties_or_none = user_properties or None
 
     total_changes: dict[str, int] = {
@@ -539,23 +551,22 @@ def set_drawings_properties(
         "changes_applied": total_changes,
         "property_errors": property_errors,
     }
-    return ToolResult(structured_content=result)
+    return ToolResult(structured_content=flag_empty_scope(result, marks, "No drawing marks given, nothing updated"))
 
 
 @drawings_provider.tool(tags={"drawings"}, annotations={"readOnlyHint": False, "destructiveHint": True})
 @mcp_handler(scope="tool")
 def set_drawings_issue_state(
-    marks: Annotated[list[str], Field(description="List of drawing marks to issue or unissue. Leave empty to use the currently selected drawings")] = [],
+    marks: Annotated[list[str] | None, Field(description="Drawing marks to issue or unissue. Omit for the drawings selected in the Document Manager, empty for none")] = None,
     action: Annotated[Literal["issue", "unissue"], Field(description="Whether to issue or unissue the drawings")] = "issue",
 ) -> ToolResult:
     """
     Issue or unissue drawings by their marks.
 
-    If marks are empty, acts on the currently selected drawings in Tekla.
     This is a drawing list level action, it does not require any drawing to be open.
     """
     handler = TeklaDrawingHandler()
-    target_drawings = handler.get_drawings_by_marks(marks or None)
+    target_drawings = handler.get_drawings_by_marks(marks)
 
     if action == "issue":
         action_fn = handler.issue_drawing
@@ -600,23 +611,21 @@ def set_drawings_issue_state(
         "modified_count": modified_count,
         "errors": errors,
     }
-    return ToolResult(structured_content=result)
+    return ToolResult(structured_content=flag_empty_scope(result, marks, f"No drawing marks given, nothing {action}d"))
 
 
 @drawings_provider.tool(tags={"drawings"}, annotations={"readOnlyHint": False, "destructiveHint": True})
 @mcp_handler(scope="tool")
 def update_drawings(
-    marks: Annotated[list[str], Field(description="List of drawing marks to update. Leave empty to use the currently selected drawings")] = [],
+    marks: Annotated[list[str] | None, Field(description="Drawing marks to update. Omit for the drawings selected in the Document Manager, empty for none")] = None,
 ) -> ToolResult:
     """
     Update drawings by their marks, refreshing them from the model.
 
-    If marks are empty, acts on the currently selected drawings in Tekla.
-
     Numbering must be up to date before calling this tool.
     """
     handler = TeklaDrawingHandler()
-    target_drawings = handler.get_drawings_by_marks(marks or None)
+    target_drawings = handler.get_drawings_by_marks(marks)
 
     # UpdateDrawing acts directly on the drawing list, unlike SetUserProperty -
     # no Modify()/CommitChanges() is needed or applicable here.
@@ -660,7 +669,7 @@ def update_drawings(
         "skipped_count": skipped_count,
         "errors": errors,
     }
-    return ToolResult(structured_content=result)
+    return ToolResult(structured_content=flag_empty_scope(result, marks, "No drawing marks given, nothing updated"))
 
 
 def _wait_for_new_files(directory: Path, pattern: str, before: set[Path], expected_count: int, timeout: float, *, wait_message: str | None = None) -> list[Path]:
@@ -788,7 +797,7 @@ def _run_print_macro(model_path: str, setting_name: str, marks: list[str], poll:
 @drawings_provider.tool(tags={"drawings"}, annotations={"readOnlyHint": True, "destructiveHint": False})
 @mcp_handler(scope="tool")
 def print_drawings(
-    marks: Annotated[list[str], Field(description="List of drawing marks to process. Leave empty to use the currently selected drawings")] = [],
+    marks: Annotated[list[str] | None, Field(description="Drawing marks to print. Omit for the drawings selected in the Document Manager, empty for none")] = None,
     print_settings: Annotated[str | None, Field(description="Name of a customer '.PdfPrintOptions.xml' print setting. When set, size auto-detection is skipped and the setting is used as-is")] = None,
 ) -> ToolResult:
     """
@@ -797,14 +806,13 @@ def print_drawings(
     Two modes: with `print_settings`, the named setting is used as-is. Without
     it, paper size, orientation and multi-sheet tiling (A0-A4, or a clean
     tiling of one) are auto-detected per drawing, and drawings sharing the
-    same detected size are batched into a single macro call. Empty `marks`
-    uses the current Tekla selection.
+    same detected size are batched into a single macro call.
     """
     handler = TeklaDrawingHandler()
     if handler.get_active_drawing() is not None:
         raise RuntimeError("A drawing is currently open. Close it first with `close_drawing` before exporting.")
 
-    target_drawings = handler.get_drawings_by_marks(marks or None)
+    target_drawings = handler.get_drawings_by_marks(marks)
 
     model_path = TeklaModel().model_path
     raw_dir = get_export_output_dir()
@@ -823,16 +831,16 @@ def print_drawings(
             raise ValueError(f"Print settings '{customer_setting}' not found. Available settings: {available}")
 
         expected_marks = [d.mark for d in target_drawings]
-        _run_print_macro(model_path, setting_stem, expected_marks, lambda: None)
-        return ToolResult(
-            structured_content={
-                "status": "success",
-                "message": f"Print submitted for {len(expected_marks)} drawing(s) using settings '{setting_stem}'. Output location is defined by the settings.",
-                "settings": setting_stem,
-                "total": len(expected_marks),
-                "marks": expected_marks,
-            }
-        )
+        if expected_marks:
+            _run_print_macro(model_path, setting_stem, expected_marks, lambda: None)
+        named_result: dict[str, Any] = {
+            "status": "success",
+            "message": f"Print submitted for {len(expected_marks)} drawing(s) using settings '{setting_stem}'. Output location is defined by the settings.",
+            "settings": setting_stem,
+            "total": len(expected_marks),
+            "marks": expected_marks,
+        }
+        return ToolResult(structured_content=flag_empty_scope(named_result, marks, "No drawing marks given, nothing printed"))
 
     base_xml = (get_config_dir() / "attributes" / f"{PDF_BASE_SETTING}{PDF_PRINT_OPTIONS_EXTENSION}").read_text(encoding="utf-8")
     # OutputToSingleFile is a user-adjustable field on the base setting (see
@@ -951,7 +959,7 @@ def print_drawings(
         "warnings": warnings,
         "errors": errors,
     }
-    return ToolResult(structured_content=result)
+    return ToolResult(structured_content=flag_empty_scope(result, marks, "No drawing marks given, nothing printed"))
 
 
 def _close_export_dialog() -> None:
@@ -1017,7 +1025,7 @@ def _run_export_macro(model_path: str, setting_name: str, marks: list[str], poll
 @drawings_provider.tool(tags={"drawings"}, annotations={"readOnlyHint": True, "destructiveHint": False})
 @mcp_handler(scope="tool")
 def export_drawings(
-    marks: Annotated[list[str], Field(description="Drawing marks to export. Leave empty to use the currently selected drawings")] = [],
+    marks: Annotated[list[str] | None, Field(description="Drawing marks to export. Omit for the drawings selected in the Document Manager, empty for none")] = None,
     drawing_format: Annotated[DrawingExportFormat, Field(description="Output format: dxf, dwg or dgn")] = DrawingExportFormat.DWG,
     version: Annotated[DrawingExportVersion | None, Field(description="AutoCAD version: 2000, 2004, 2007, 2010 or 2013. Defaults to 2010")] = None,
     export_settings: Annotated[str | None, Field(description="Name of a customer '.dwgsetting' export setting. When set, format/version are ignored and the setting is used as-is")] = None,
@@ -1026,8 +1034,7 @@ def export_drawings(
     Export drawings via the Document Manager export macro.
 
     Two modes: with `export_settings`, the named setting is used as-is. Without
-    it, the base setting is patched with `drawing_format` and `version`. Empty
-    `marks` uses the current Tekla selection.
+    it, the base setting is patched with `drawing_format` and `version`.
     """
     # Coerce to enums so direct calls validate too (raises ValueError on bad values)
     drawing_format = DrawingExportFormat(drawing_format)
@@ -1038,10 +1045,7 @@ def export_drawings(
     if handler.get_active_drawing() is not None:
         raise RuntimeError("A drawing is currently open. Close it first with `close_drawing` before exporting.")
 
-    target_drawings = handler.get_drawings_by_marks(marks or None)
-    if not target_drawings:
-        raise ValueError("No drawings selected. Select drawings in Document Manager or pass the `marks` parameter.")
-
+    target_drawings = handler.get_drawings_by_marks(marks)
     expected_marks = [d.mark for d in target_drawings]
     model_path = TeklaModel().model_path
 
@@ -1073,7 +1077,8 @@ def export_drawings(
         # then install it into the model so the macro selects it by name.
         base_xml = (get_config_dir() / "attributes" / f"{EXPORT_BASE_SETTING}{DWGSETTING_EXTENSION}").read_text(encoding="utf-8")
         patched = patch_dwgsetting_xml(base_xml, file_extension=ext, file_version=file_version, output_dir=raw_dir)
-        install_export_settings_content(model_path, f"{EXPORT_BASE_SETTING}{DWGSETTING_EXTENSION}", patched)
+        if expected_marks:
+            install_export_settings_content(model_path, f"{EXPORT_BASE_SETTING}{DWGSETTING_EXTENSION}", patched)
 
     logger.info("export_drawings: %s mode, %d drawing(s), setting '%s'", mode, len(expected_marks), setting_name)
 
@@ -1105,7 +1110,7 @@ def export_drawings(
         expected = len(expected_marks)
         return _wait_for_new_files(out, f"*{ext}", before_files, expected, get_export_timeout(), wait_message=f"Waiting for {expected} export file(s) to appear in {output_dir}...")
 
-    produced = _run_export_macro(model_path, setting_name, expected_marks, _poll)
+    produced = _run_export_macro(model_path, setting_name, expected_marks, _poll) if expected_marks else []
 
     if mode == "named":
         result: dict[str, Any] = {
@@ -1126,7 +1131,7 @@ def export_drawings(
             "exported": len(produced),
             "files": sorted(p.name for p in produced),
         }
-    return ToolResult(structured_content=result)
+    return ToolResult(structured_content=flag_empty_scope(result, marks, "No drawing marks given, nothing exported"))
 
 
 @drawings_provider.tool(tags={"drawings"}, annotations={"readOnlyHint": True, "destructiveHint": False})
@@ -1517,11 +1522,10 @@ def _find_unmarked_in_view(view: TeklaDrawingView, model: TeklaModel, wanted_cat
 @drawings_provider.tool(tags={"drawings"}, annotations={"readOnlyHint": True, "destructiveHint": False})
 @mcp_handler(scope="tool")
 def check_for_unmarked_objects(
-    view_keys: Annotated[list[str], Field(description="Views to check (from `get_drawing_views`). Empty checks every non-sheet view in the active drawing")] = [],
+    view_keys: Annotated[list[str] | None, Field(description="Views to check (from `get_drawing_views`). Omit for every non-sheet view, empty for none")] = None,
     categories: Annotated[
-        list[Literal["all", "parts", "reinforcement", "bolts"]],
-        Field(description="Object categories to check. `all` (or empty) checks parts, reinforcement and bolts"),
-    ] = [],
+        list[Literal["all", "parts", "reinforcement", "bolts"]] | None, Field(description="Object categories to check. Omit or pass `all` for parts, reinforcement and bolts, empty for none")
+    ] = None,
     limit: Annotated[int, Field(description="Max unmarked objects in the list", ge=1)] = 200,
 ) -> ToolResult:
     """
@@ -1531,8 +1535,13 @@ def check_for_unmarked_objects(
     handler.require_active_drawing()
     model = TeklaModel()
 
-    views = [handler.get_view_by_key(view_key) for view_key in dict.fromkeys(view_keys)] if view_keys else [v for v in handler.get_drawing_views() if not v.is_sheet]
-    wanted_categories: set[str] = {"parts", "reinforcement", "bolts"} if not categories or "all" in categories else set(categories)
+    wanted_categories: set[str] = {"parts", "reinforcement", "bolts"} if categories is None or "all" in categories else set(categories)
+    if not wanted_categories:
+        views = []
+    elif view_keys is None:
+        views = [v for v in handler.get_drawing_views() if not v.is_sheet]
+    else:
+        views = [handler.get_view_by_key(view_key) for view_key in dict.fromkeys(view_keys)]
 
     counts_by_category: dict[str, dict[str, int]] = {category: {"total": 0, "missing": 0} for category in wanted_categories}
     unmarked: list[dict[str, Any]] = []
@@ -1550,18 +1559,22 @@ def check_for_unmarked_objects(
     unmarked = unmarked[:limit]
 
     logger.info("check_for_unmarked_objects: %d view(s) checked, %d unmarked object(s) found, %d unresolved", len(views), len(unmarked), unresolved_count)
-    return ToolResult(
-        structured_content={
-            "status": "success",
-            "view_keys_checked": [v.view_key for v in views],
-            "categories_checked": sorted(wanted_categories),
-            "counts_by_category": counts_by_category,
-            "unresolved_count": unresolved_count,
-            "unmarked": unmarked,
-            "limit": limit,
-            "has_more": has_more,
-        }
-    )
+    result: dict[str, Any] = {
+        "status": "success",
+        "view_keys_checked": [v.view_key for v in views],
+        "categories_checked": sorted(wanted_categories),
+        "counts_by_category": counts_by_category,
+        "unresolved_count": unresolved_count,
+        "unmarked": unmarked,
+        "limit": limit,
+        "has_more": has_more,
+    }
+    # Both lists can be empty: name the views then, since they are checked first
+    if view_keys == []:
+        flag_empty_scope(result, view_keys, "No views given, nothing checked")
+    else:
+        flag_empty_scope(result, categories, "No categories given, nothing checked")
+    return ToolResult(structured_content=result)
 
 
 @drawings_provider.tool(tags={"drawings"}, annotations={"readOnlyHint": False, "destructiveHint": True})
@@ -1581,23 +1594,21 @@ def move_view(
     if tekla_view.is_sheet:
         raise RuntimeError("Cannot move the sheet view.")
 
-    ox, oy = tekla_view.origin
-    new_x = ox + dx
-    new_y = oy + dy
-    tekla_view.origin = (new_x, new_y)
-    if not tekla_view.modify():
+    # Add only the offset to the exact origin, rewriting the rounded origin would nudge the view
+    if not tekla_view.shift(dx, dy):
         raise RuntimeError(f"Failed to move view '{view_key}'.")
 
     if not drawing.commit_changes():
         raise RuntimeError(f"CommitChanges() failed after moving view '{view_key}'.")
 
-    return ToolResult(structured_content={"status": "success", "view_key": view_key, "new_origin_x": round(new_x, 1), "new_origin_y": round(new_y, 1)})
+    new_x, new_y = tekla_view.origin
+    return ToolResult(structured_content={"status": "success", "view_key": view_key, "new_origin_x": new_x, "new_origin_y": new_y})
 
 
 @drawings_provider.tool(tags={"drawings"}, annotations={"readOnlyHint": False, "destructiveHint": True})
 @mcp_handler(scope="tool")
 def align_section_views(
-    view_keys: Annotated[list[str], Field(description="Section view keys to align (from `get_drawing_views`). Aligns all section views when empty")] = [],
+    view_keys: Annotated[list[str] | None, Field(description="Section view keys to align (from `get_drawing_views`). Omit for all section views, empty for none")] = None,
     overlap_tolerance: Annotated[
         float,
         Field(description="Overlap in mm, on the non-aligned axis, above which a section is treated as intentionally placed outside its projection lane and left as-is"),
@@ -1606,13 +1617,13 @@ def align_section_views(
     """
     Align section views in projection with the view they were cut from.
 
-    A horizontal cut aligns X, a vertical cut aligns Y.  The parent is the
-    view holding a section mark whose name matches the section view's name.
+    A horizontal cut aligns X, a vertical cut aligns Y. The parent is the view
+    holding a section mark whose name matches the section view's name.
 
     A section is only aligned if it sits in its projection lane: beside the
-    parent for a vertical cut, above/below it for a horizontal cut. `overlap_tolerance`
-    sets how much non-aligned-axis overlap is tolerated before a section counts as
-    out-of-lane.
+    parent for a vertical cut, above or below it for a horizontal cut.
+    `overlap_tolerance` sets how much overlap on the other axis is tolerated
+    before a section counts as out of its lane.
     """
     handler = TeklaDrawingHandler()
     drawing = handler.require_active_drawing()
@@ -1620,17 +1631,27 @@ def align_section_views(
     tekla_views = [v for v in handler.get_drawing_views() if not v.is_sheet]
     by_key = {v.view_key: v for v in tekla_views}
 
-    # Parent lookup must see every view: a section's parent may be outside view_keys.
-    parents = detect_section_parents(tekla_views)
+    # Frames of every view, shifted as views move, so the checks see the final layout
+    frames = {tv.view_key: tv.frame_box for tv in tekla_views}
+    sheet_width, sheet_height = drawing.sheet_size
+    sheet = BBox(0.0, 0.0, sheet_width, sheet_height)
+    # Pages of a multi-page sheet: a section is never moved onto another page
+    grid = detect_sheet_grid(sheet_width, sheet_height)
+    _, cols, rows = grid or (None, 1, 1)
+
+    # Parent lookup must see every view: a section's parent may be outside view_keys
+    owners = find_section_mark_owners(tekla_views)
 
     # Views already within this many mm of their projection are left untouched
     snap_tolerance = get_tolerance("snap_tolerance", group="drawings", default=0.1)
 
     target_set: set[str] | None = None
     moves: list[dict[str, Any]] = []
+    already_aligned: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
     failed: list[dict[str, Any]] = []
-    if view_keys:
+    # An empty list selects no views: it must never widen to all of them
+    if view_keys is not None:
         missing = [k for k in view_keys if k not in by_key]
         if missing:
             raise ValueError(f"View(s) not found: {missing}. Use `get_drawing_views` to list valid keys.")
@@ -1639,88 +1660,112 @@ def align_section_views(
             if by_key[key].view_type != "SectionView":
                 skipped.append({"view_key": key, "view_name": by_key[key].name, "reason": "not a section view, cannot align"})
 
+    resolved: dict[str, tuple[str, Any]] = {}
     for v in tekla_views:
-        if v.view_type != "SectionView":
+        if v.view_type != "SectionView" or (target_set is not None and v.view_key not in target_set):
             continue
-        if target_set is not None and v.view_key not in target_set:
-            continue
-        entry = parents.get(v.view_key)
-        if entry is None:
+        candidates = owners.get(v.view_key, [])
+        if not candidates:
             skipped.append({"view_key": v.view_key, "view_name": v.name, "reason": "no matching section mark found"})
-            continue
-        parent_key, mark = entry
-        parent_view = by_key[parent_key]
-        alignment = compute_section_alignment(v, parent_view, mark)
+        elif len(candidates) > 1:
+            names = [by_key[owner_key].name or owner_key for owner_key, _ in candidates]
+            skipped.append({"view_key": v.view_key, "view_name": v.name, "reason": f"ambiguous parent: section marks named '{v.name}' in views {names}"})
+        else:
+            resolved[v.view_key] = candidates[0]
+
+    # A section cut from another section moves after it, so it lines up with where the parent ends up
+    for key in sorted(resolved, key=lambda k: resolved[k][0] in resolved):
+        v = by_key[key]
+        parent_key, mark = resolved[key]
+        alignment = compute_section_alignment(v, by_key[parent_key], mark)
         if alignment is None:
-            skipped.append({"view_key": v.view_key, "view_name": v.name, "reason": "section mark has no endpoint geometry (LeftPoint/RightPoint)"})
+            skipped.append({"view_key": key, "view_name": v.name, "reason": "section mark has no endpoint geometry (LeftPoint/RightPoint)"})
+            continue
+        angle = math.degrees(math.atan2(abs(mark.RightPoint.Y - mark.LeftPoint.Y), abs(mark.RightPoint.X - mark.LeftPoint.X)))
+        angle = min(angle, 90.0 - angle)
+        if angle > 1.0:
+            skipped.append({"view_key": key, "view_name": v.name, "reason": f"inclined cut ({angle:.1f} degrees), only horizontal and vertical cuts are aligned"})
             continue
         axis, delta = alignment
         if abs(delta) < snap_tolerance:
-            continue  # already aligned
+            already_aligned.append({"view_key": key, "view_name": v.name, "parent_view_key": parent_key, "axis": axis})
+            continue
 
         # Placement classifier, not a collision check. If the section overlaps the
         # parent on the axis that does not change during alignment, it was likely
         # placed outside its normal lane on purpose. Aligning it would move it across
         # the parent, so we leave it where it is
-        v_fx, v_fy = v.frame_origin
-        p_fx, p_fy = parent_view.frame_origin
-        if axis == "y":
-            v_x_end = v_fx + v.width
-            p_x_end = p_fx + parent_view.width
-            overlap = min(v_x_end, p_x_end) - max(v_fx, p_fx)
-            if overlap > overlap_tolerance:
-                skipped.append(
-                    {"view_key": v.view_key, "view_name": v.name, "reason": f"left as-is: placed outside the projection lane (X-overlap with parent {overlap:.1f} mm > {overlap_tolerance} mm)"}
-                )
-                continue
-        else:
-            v_y_end = v_fy + v.height
-            p_y_end = p_fy + parent_view.height
-            overlap = min(v_y_end, p_y_end) - max(v_fy, p_fy)
-            if overlap > overlap_tolerance:
-                skipped.append(
-                    {"view_key": v.view_key, "view_name": v.name, "reason": f"left as-is: placed outside the projection lane (Y-overlap with parent {overlap:.1f} mm > {overlap_tolerance} mm)"}
-                )
-                continue
+        f, p = frames[key], frames[parent_key]
+        overlap = min(f.ymax, p.ymax) - max(f.ymin, p.ymin) if axis == "x" else min(f.xmax, p.xmax) - max(f.xmin, p.xmin)
+        if overlap > overlap_tolerance:
+            other = "Y" if axis == "x" else "X"
+            skipped.append({"view_key": key, "view_name": v.name, "reason": f"left as-is: placed outside the projection lane ({other}-overlap with parent {overlap:.1f} mm > {overlap_tolerance} mm)"})
+            continue
 
-        ox, oy = v.origin
-        v.origin = (ox + delta, oy) if axis == "x" else (ox, oy + delta)
+        moved_frame = BBox(f.xmin + delta, f.ymin, f.xmax + delta, f.ymax) if axis == "x" else BBox(f.xmin, f.ymin + delta, f.xmax, f.ymax + delta)
+        page_before, page_after = (assign_sheet_number(b.xmin, b.ymin, b.xmax - b.xmin, b.ymax - b.ymin, sheet_width / cols, sheet_height / rows, cols, rows) for b in (f, moved_frame))
+        if grid and page_before and page_after and page_before != page_after:
+            skipped.append({"view_key": key, "view_name": v.name, "reason": f"left as-is: aligning would move it from page {page_before} to page {page_after}"})
+            continue
+
         # Collect per-view failures and keep going, rather than aborting mid-loop
         # and stranding views already moved in this pass
         try:
-            if not v.modify():
-                failed.append({"view_key": v.view_key, "view_name": v.name, "reason": "Modify() returned False"})
-                continue
+            ok = v.shift(delta, 0.0) if axis == "x" else v.shift(0.0, delta)
         except Exception as e:
-            logger.error("Failed to align view %s: %s", v.view_key, e)
-            failed.append({"view_key": v.view_key, "view_name": v.name, "reason": str(e)})
+            logger.error("Failed to align view %s: %s", key, e)
+            failed.append({"view_key": key, "view_name": v.name, "reason": str(e)})
             continue
-        moves.append(
-            {
-                "view_key": v.view_key,
-                "view_name": v.name,
-                "parent_view_key": parent_key,
-                "axis": axis,
-                "delta": round(delta, 1),
-            }
-        )
+        if not ok:
+            failed.append({"view_key": key, "view_name": v.name, "reason": "Modify() returned False"})
+            continue
+        frames[key] = moved_frame
+        moves.append({"view_key": key, "view_name": v.name, "parent_view_key": parent_key, "axis": axis, "delta": round(delta, 1)})
 
-    if moves and not drawing.commit_changes():
-        raise RuntimeError("CommitChanges() failed after aligning section views.")
+    # Warn, but keep the move, when an aligned section lands on another view or off the sheet
+    overlaps = find_box_overlaps([m["view_key"] for m in moves], frames)
+    for m in moves:
+        m["overlapping_views"] = [{"view_key": k, "view_name": by_key[k].name} for k in overlaps.get(m["view_key"], [])]
+        m["off_sheet"] = sticks_out(frames[m["view_key"]], sheet)
+    overlapping_count = sum(1 for m in moves if m["overlapping_views"])
+    off_sheet_count = sum(1 for m in moves if m["off_sheet"])
 
-    status = "partial" if moves and failed else "success" if moves else "error" if failed else "warning"
-    logger.info("align_section_views: aligned %d section view(s), skipped %d, failed %d", len(moves), len(skipped), len(failed))
-    return ToolResult(
-        structured_content={
-            "status": status,
-            "aligned_count": len(moves),
-            "moves": moves,
-            "skipped_count": len(skipped),
-            "skipped": skipped,
-            "failed_count": len(failed),
-            "failed": failed,
-        }
+    # Report the moves even when saving fails: the views were already modified
+    commit_failed = bool(moves) and not drawing.commit_changes()
+    if commit_failed or (failed and not moves):
+        status = "error"
+    elif failed:
+        status = "partial"
+    elif overlapping_count or off_sheet_count:
+        status = "warning"
+    else:
+        # Nothing to align at all is worth a warning, a drawing already in order is not
+        status = "success" if moves or already_aligned else "warning"
+    logger.info(
+        "align_section_views: aligned %d section view(s), %d already aligned, %d overlapping another view, %d off the sheet, skipped %d, failed %d",
+        len(moves),
+        len(already_aligned),
+        overlapping_count,
+        off_sheet_count,
+        len(skipped),
+        len(failed),
     )
+    result: dict[str, Any] = {
+        "status": status,
+        "aligned_count": len(moves),
+        "overlapping_count": overlapping_count,
+        "off_sheet_count": off_sheet_count,
+        "moves": moves,
+        "already_aligned_count": len(already_aligned),
+        "already_aligned": already_aligned,
+        "skipped_count": len(skipped),
+        "skipped": skipped,
+        "failed_count": len(failed),
+        "failed": failed,
+    }
+    if commit_failed:
+        result["message"] = "CommitChanges() failed after aligning section views, the moves may not be saved"
+    return ToolResult(structured_content=flag_empty_scope(result, view_keys, "No views given, nothing aligned"))
 
 
 def _section_cut(mark: Any) -> SectionCut:
@@ -1996,7 +2041,7 @@ def set_views_attributes(
 @drawings_provider.tool(tags={"drawings"}, annotations={"readOnlyHint": False, "destructiveHint": True})
 @mcp_handler(scope="tool")
 def delete_clouds(
-    view_keys: Annotated[list[str], Field(description="View keys to clear (from `get_drawing_views`). Processes all views when empty")] = [],
+    view_keys: Annotated[list[str] | None, Field(description="View keys to clear (from `get_drawing_views`). Omit for all views including the sheet view, empty for none")] = None,
 ) -> ToolResult:
     """
     Delete all clouds from the active drawing, including the sheet view.
@@ -2004,7 +2049,7 @@ def delete_clouds(
     handler = TeklaDrawingHandler()
     drawing = handler.require_active_drawing()
 
-    if view_keys:
+    if view_keys is not None:
         index = handler.index_views_by_key()
         missing = [k for k in view_keys if k not in index]
         if missing:
@@ -2054,15 +2099,14 @@ def delete_clouds(
 
     status = "success" if total_failed == 0 else "partial" if total_deleted else "error"
     logger.info("delete_clouds: found=%d deleted=%d failed=%d", total_found, total_deleted, total_failed)
-    return ToolResult(
-        structured_content={
-            "status": status,
-            "total_found": total_found,
-            "total_deleted": total_deleted,
-            "total_failed": total_failed,
-            "views": view_results,
-        }
-    )
+    result: dict[str, Any] = {
+        "status": status,
+        "total_found": total_found,
+        "total_deleted": total_deleted,
+        "total_failed": total_failed,
+        "views": view_results,
+    }
+    return ToolResult(structured_content=flag_empty_scope(result, view_keys, "No views given, nothing deleted"))
 
 
 @drawings_provider.tool(tags={"drawings"}, annotations={"readOnlyHint": False, "destructiveHint": True})
@@ -2239,9 +2283,10 @@ def _run_dxf_drawing_check(
     model_path = TeklaModel().model_path
     plotfiles_dir = Path(model_path) / "Plotfiles"
 
-    selected = handler.get_drawings_by_marks(marks or None)
+    selected = handler.get_drawings_by_marks(marks)
     if not selected:
-        raise ValueError("No drawings selected in Document Manager.")
+        # An empty `marks` checks nothing, so skip the DXF export entirely
+        return []
 
     drawing_count = len(selected)
     expected_marks = [d.mark for d in selected]
@@ -2315,7 +2360,7 @@ def _run_dxf_drawing_check(
 @drawings_provider.tool(tags={"drawings"}, annotations={"readOnlyHint": False, "destructiveHint": False})
 @mcp_handler(scope="tool")
 def check_drawing_collisions(
-    marks: Annotated[list[str] | None, Field(description="Drawing marks to check. Uses Document Manager selection when omitted.")] = None,
+    marks: Annotated[list[str] | None, Field(description="Drawing marks to check. Omit for the drawings selected in the Document Manager, empty for none")] = None,
 ) -> ToolResult:
     """
     Detect mark collisions in selected drawings by exporting to DXF and analysing geometry overlaps.
@@ -2431,7 +2476,7 @@ def check_drawing_collisions(
     }
 
     logger.info("check_drawing_collisions: %d/%d drawings, %d total issues", succeeded_count, drawing_count, len(all_issues))
-    return ToolResult(structured_content=result)
+    return ToolResult(structured_content=flag_empty_scope(result, marks, "No drawing marks given, nothing checked"))
 
 
 def _dimension_lost_all_anchors(dim: Any) -> bool | None:
@@ -2547,7 +2592,7 @@ def _collect_unattached_dimension_points(handler: TeklaDrawingHandler, targets: 
 @drawings_provider.tool(tags={"drawings"}, annotations={"readOnlyHint": False, "destructiveHint": False})
 @mcp_handler(scope="tool")
 def check_for_unattached_dimensions(
-    marks: Annotated[list[str] | None, Field(description="Drawing marks to check. Uses Document Manager selection when omitted.")] = None,
+    marks: Annotated[list[str] | None, Field(description="Drawing marks to check. Omit for the drawings selected in the Document Manager, empty for none")] = None,
 ) -> ToolResult:
     """
     Detect dimensions not attached to part geometry and cloud them.
@@ -2633,17 +2678,16 @@ def check_for_unattached_dimensions(
     status = "success" if failed_count == 0 else "error" if succeeded_count == 0 else "partial"
 
     logger.info("check_for_unattached_dimensions: %d/%d drawings, %d unattached points", succeeded_count, drawing_count, total_unattached)
-    return ToolResult(
-        structured_content={
-            "status": status,
-            "drawings_selected": drawing_count,
-            "drawings_succeeded": succeeded_count,
-            "drawings_failed": failed_count,
-            "dimension_points_checked": total_checked,
-            "total_unattached": total_unattached,
-            "degraded_dimensions": total_degraded,
-            "clouds_drawn": total_clouds_drawn,
-            "cloud_failures": total_cloud_failures,
-            "per_drawing": per_drawing_results,
-        }
-    )
+    result: dict[str, Any] = {
+        "status": status,
+        "drawings_selected": drawing_count,
+        "drawings_succeeded": succeeded_count,
+        "drawings_failed": failed_count,
+        "dimension_points_checked": total_checked,
+        "total_unattached": total_unattached,
+        "degraded_dimensions": total_degraded,
+        "clouds_drawn": total_clouds_drawn,
+        "cloud_failures": total_cloud_failures,
+        "per_drawing": per_drawing_results,
+    }
+    return ToolResult(structured_content=flag_empty_scope(result, marks, "No drawing marks given, nothing checked"))

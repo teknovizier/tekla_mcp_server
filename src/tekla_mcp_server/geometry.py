@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import itertools
 import math
-from collections.abc import Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal
 
@@ -199,6 +199,28 @@ class BBox(tuple):
         dx = max(other.xmin - self.xmax, self.xmin - other.xmax, 0.0)
         dy = max(other.ymin - self.ymax, self.ymin - other.ymax, 0.0)
         return math.hypot(dx, dy)
+
+
+def find_box_overlaps(keys: Iterable[str], boxes: Mapping[str, BBox]) -> dict[str, list[str]]:
+    """
+    Find the other boxes that each given box overlaps.
+
+    Boxes that only touch along an edge do not count as overlapping.
+
+    Args:
+        keys: Keys in `boxes` to check.
+        boxes: All boxes by key, including the ones named in `keys`.
+
+    Returns:
+        Dict of key -> keys of the boxes it overlaps, in `boxes` order. Keys
+        without any overlap are omitted.
+    """
+    result: dict[str, list[str]] = {}
+    for key in keys:
+        hits = [other for other, box in boxes.items() if other != key and boxes[key].overlaps(box)]
+        if hits:
+            result[key] = hits
+    return result
 
 
 class Segment(tuple):

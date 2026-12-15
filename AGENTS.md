@@ -6,6 +6,7 @@ This file defines basic rules for AI agents and human contributors working on th
 
 ## Agent Behavior Expectations
 
+- **Simplest is best**: pick the simplest solution that works. Keep small logic inline where it is used, and add no new module, class or helper unless the code clearly needs it
 - Change only files directly related to the request
 - Don't add new dependencies without approval
 - Never use Tekla API in unit tests
@@ -27,6 +28,7 @@ Failures CI cannot catch (silent, delayed or Tekla-behavioral):
 - **CI-enforced invariants** (pure-AST unit tests that fail the PR): `test_tool_annotations.py` requires every `@<provider>.tool` to pass `annotations` with a boolean `readOnlyHint` (and a boolean `destructiveHint` when not read-only), `test_docs_reference_parity.py` requires `docs/reference.md` to list exactly the tools and resources in code. Both scan only `providers/*_provider.py` (resources: only `resources_provider.py`), so a tool or resource defined elsewhere evades both checks.
 - **`readOnlyHint` is security-critical**: read-only mode (`ReadOnlyToolFilter`) only filters tool visibility - there is no runtime write-block, and CI checks the hint is present, not correct. A mutating tool mislabeled `readOnlyHint: True` will run in read-only mode. Only human review catches a wrong hint.
 - **`SetUserProperty` returns `True` when Tekla stored something else**: it cuts UDA names at 19 characters (longer names with the same start merge into one UDA), text values at 255 characters (measured on Tekla 2026) and converts text to the Windows code page of the machine, replacing characters outside it with a look-alike or `?` (measured on a cp1251 machine: `ÅÄÖ` was stored as `AAO`, and two names that differed only in such characters became one UDA). An option list UDA stores the 0-based index of its entry, so its label as text shows blank and this is not detected. Never call `SetUserProperty` directly, use `set_user_property` of the wrappers (the `Uda` class in `uda.py`), which checks the name and text, reads the value back and restores the previous value on a mismatch.
+- **Omitted vs empty list**: an optional list that picks what a tool acts on (`marks`, `view_keys`, `guids`, `uda_names`, `categories`) is typed `list[...] | None = None`. `None` is the default scope (the selection, all views, all UDAs), an empty list is nothing. Wrap the result in `flag_empty_scope` (`utils.py`) so an empty list returns `warning`. Test with `is None` / `is not None`, never `if keys:` or `keys or None`: an empty list usually comes from a filter that matched nothing and must not widen to everything. A required list (e.g. `delete_views`) rejects an empty list with an error instead. CI does not check this.
 - **Logging uses lazy `%`-args**: in `logger.*` calls use `logger.info("x=%s", x)`, never f-strings (defers formatting, this is the one place f-strings are not used).
 
 ---

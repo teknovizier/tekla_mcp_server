@@ -64,9 +64,10 @@ class TestGetDrawingsByMarks:
         with pytest.raises(ValueError, match=r"not found: \['X1'\]"):
             handler.get_drawings_by_marks(["X1"])
 
-    def test_empty_marks_raise(self, handler):
-        with pytest.raises(ValueError, match="No drawings found or selected"):
-            handler.get_drawings_by_marks([])
+    def test_empty_marks_return_nothing(self, handler):
+        # An empty list never falls back to the selection
+        assert handler.get_drawings_by_marks([]) == []
+        handler.handler.GetDrawingSelector.assert_not_called()
 
     def test_none_uses_selection(self, handler):
         result = handler.get_drawings_by_marks(None)

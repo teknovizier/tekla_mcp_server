@@ -24,6 +24,7 @@ from tekla_mcp_server.tekla.drawing_utils import (
     color_for_issue_types,
     compute_section_alignment,
     detect_section_parents,
+    find_section_mark_owners,
     detect_sheet_grid,
 )
 from tekla_mcp_server.tekla.loader import DotPrintPaperSize, DrawingColors
@@ -112,16 +113,28 @@ class StubMark:
 
 
 class StubView:
-    def __init__(self, view_key, name, view_type, origin=(0.0, 0.0), scale=30.0, section_marks=()):
+    """View whose coordinate system is the model's, moved by `cs_offset` (model mm)."""
+
+    def __init__(self, view_key, name, view_type, origin=(0.0, 0.0), scale=30.0, section_marks=(), cs_offset=(0.0, 0.0)):
         self.view_key = view_key
         self.name = name
         self.view_type = view_type
         self.origin_x, self.origin_y = origin
         self.scale = scale
+        self.cs_offset = cs_offset
         self._section_marks = list(section_marks)
 
     def get_section_marks(self):
         return self._section_marks
+
+    def from_view_coords(self, x, y):
+        return (x + self.cs_offset[0], y + self.cs_offset[1])
+
+    def to_view_coords(self, point):
+        return (point[0] - self.cs_offset[0], point[1] - self.cs_offset[1])
+
+    def to_sheet(self, x, y):
+        return (self.origin_x + x / self.scale, self.origin_y + y / self.scale)
 
 
 class TestDetectSectionParents:
@@ -159,6 +172,20 @@ class TestDetectSectionParents:
             result = detect_section_parents([parent1, parent2, child])
         assert result == {"SectionView_2": ("FrontView_1", m1)}
         assert any("matches section marks" in r.message for r in caplog.records)
+
+
+class TestFindSectionMarkOwners:
+    def test_lists_every_candidate(self):
+        m1 = StubMark((0, 0), (100, 0))
+        m2 = StubMark((0, 50), (100, 50))
+        parent1 = StubView("FrontView_1", "MAIN", "FrontView", section_marks=[("B", m1)])
+        parent2 = StubView("FrontView_3", "OTHER", "FrontView", section_marks=[("B", m2)])
+        child = StubView("SectionView_2", "B", "SectionView")
+        assert find_section_mark_owners([parent1, parent2, child]) == {"SectionView_2": [("FrontView_1", m1), ("FrontView_3", m2)]}
+
+    def test_section_without_mark_is_omitted(self):
+        child = StubView("SectionView_2", "B", "SectionView")
+        assert find_section_mark_owners([child]) == {}
 
 
 class TestComputeSectionAlignment:
@@ -223,6 +250,26 @@ class TestComputeSectionAlignment:
         axis, delta_far = compute_section_alignment(child, parent, far)
         assert axis == "x"
         assert delta_far - delta_near == pytest.approx(-10.0, abs=0.05)
+
+    def test_child_coordinate_system_offset_is_followed(self):
+        # The section's own coordinate system starts 600 model mm further along X than the
+        # parent's. The cut midpoint then sits at local X -600 in the section, so at 1:20 the
+        # section must move +30 mm, a case the old origin-only formula got wrong.
+        mark = StubMark((300.0, 0.0), (-300.0, 0.0))
+        parent = StubView("FrontView_P", "PARENT", "FrontView", origin=(0.0, 0.0), scale=20.0)
+        child = StubView("SectionView_C", "X", "SectionView", origin=(0.0, 0.0), scale=20.0, cs_offset=(600.0, 0.0))
+        axis, delta = compute_section_alignment(child, parent, mark)
+        assert axis == "x"
+        assert delta == pytest.approx(30.0)
+
+    def test_live_mixed_scale_section(self):
+        # Section 34 on the live drawing: 1:30 under a 1:20 parent, aligned when its origin is -153.545
+        mark = StubMark((270.0, 1290.0), (-5610.0, 1290.0))
+        parent = StubView("FrontView_P", "PARENT", "FrontView", origin=(-109.045, 1080.55), scale=20.0)
+        child = StubView("SectionView_C", "34", "SectionView", origin=(-153.545 + 12.0, 561.3), scale=30.0)
+        axis, delta = compute_section_alignment(child, parent, mark)
+        assert axis == "x"
+        assert delta == pytest.approx(-12.0, abs=1e-6)
 
     def test_mark_without_endpoints_returns_none(self):
         # A mark missing LeftPoint/RightPoint cannot be projected.

@@ -11,6 +11,7 @@ from tekla_mcp_server.utils import (
     build_report_filename,
     dedupe_guids,
     find_bolt_catalog_error,
+    flag_empty_scope,
     normalize_attribute_name,
     normalize_guid,
     format_coordinate_string,
@@ -247,3 +248,25 @@ class TestFindBoltCatalogError:
         error = find_bolt_catalog_error("7990", 17.0, BOLT_CATALOG)
         assert error is not None
         assert "[12.0, 16.0]" in error
+
+
+class TestFlagEmptyScope:
+    def test_empty_list_turns_result_into_warning(self):
+        result = flag_empty_scope({"status": "success"}, [], "No views given, nothing deleted")
+        assert result == {"status": "warning", "message": "No views given, nothing deleted"}
+
+    def test_omitted_list_leaves_result_alone(self):
+        result = {"status": "success"}
+        assert flag_empty_scope(result, None, "unused") == {"status": "success"}
+
+    def test_non_empty_list_leaves_result_alone(self):
+        result = {"status": "partial", "message": "kept"}
+        assert flag_empty_scope(result, ["A1"], "unused") == {"status": "partial", "message": "kept"}
+
+    def test_changes_the_result_in_place(self):
+        result = {"status": "error"}
+        assert flag_empty_scope(result, [], "No marks given") is result
+        assert result["status"] == "warning"
+
+    def test_empty_tuple_counts_as_empty(self):
+        assert flag_empty_scope({"status": "success"}, (), "No marks given")["status"] == "warning"

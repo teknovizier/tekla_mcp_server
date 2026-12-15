@@ -6,6 +6,7 @@ where Tekla is not available.
 """
 
 import os
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -86,6 +87,37 @@ class TestOrigin:
             wrapper.origin = (300.0, 400.0)
             mock_point.assert_called_once_with(300.0, 400.0, 0)
             assert mock_view.Origin == mock_point.return_value
+
+
+class TestShift:
+    @pytest.fixture
+    def exact_origin(self, mock_view: MagicMock):
+        # Unrounded origin, as Tekla keeps it
+        mock_view.Origin = SimpleNamespace(X=100.04512, Y=200.04987, Z=0.0)
+
+    def test_adds_offset_to_exact_origin(self, wrapper: TeklaDrawingView, mock_view: MagicMock, exact_origin):
+        assert wrapper.shift(5.0, 0.0) is True
+        assert mock_view.Origin.X == pytest.approx(105.04512, abs=1e-9)
+        # The axis without an offset keeps its exact value, no rounding nudge
+        assert mock_view.Origin.Y == pytest.approx(200.04987, abs=1e-9)
+
+    def test_restores_origin_when_modify_fails(self, wrapper: TeklaDrawingView, mock_view: MagicMock, exact_origin):
+        mock_view.Modify.return_value = False
+        assert wrapper.shift(5.0, 3.0) is False
+        assert (mock_view.Origin.X, mock_view.Origin.Y) == pytest.approx((100.04512, 200.04987), abs=1e-9)
+
+    def test_restores_origin_when_modify_raises(self, wrapper: TeklaDrawingView, mock_view: MagicMock, exact_origin):
+        mock_view.Modify.side_effect = RuntimeError("boom")
+        with pytest.raises(RuntimeError, match="boom"):
+            wrapper.shift(5.0, 3.0)
+        assert (mock_view.Origin.X, mock_view.Origin.Y) == pytest.approx((100.04512, 200.04987), abs=1e-9)
+
+
+class TestToSheet:
+    def test_scales_from_exact_origin(self, wrapper: TeklaDrawingView, mock_view: MagicMock):
+        mock_view.Origin = SimpleNamespace(X=10.04, Y=20.06, Z=0.0)
+        # Scale 0.5 in the fixture: 1 mm in the view is 2 mm on the sheet
+        assert wrapper.to_sheet(3.0, -4.0) == pytest.approx((16.04, 12.06))
 
 
 class TestModify:

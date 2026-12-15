@@ -9,7 +9,7 @@ import math
 import re
 from functools import wraps
 from pathlib import Path
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from typing import Any, Literal
 
 from fastmcp.resources import ResourceContent, ResourceResult
@@ -110,6 +110,26 @@ def log_function_call(func: Callable) -> Callable:
         return func(*args, **kwargs)
 
     return wrapper
+
+
+def flag_empty_scope(result: dict[str, Any], scope: Sequence[Any] | None, message: str) -> dict[str, Any]:
+    """
+    Turn a tool result into a no-op warning when the caller passed an empty list.
+
+    Overwrites `status` and `message` of `result`. An omitted list (`None`) leaves it as is.
+
+    Args:
+        result: Structured content of the tool result, changed in place
+        scope: The list the caller passed, or None when it was omitted
+        message: Message saying that nothing was given and nothing was done
+
+    Returns:
+        The same `result`
+    """
+    if scope is not None and not scope:
+        result["status"] = "warning"
+        result["message"] = message
+    return result
 
 
 def mcp_handler(scope: Literal["tool", "resource"] = "tool") -> Callable:

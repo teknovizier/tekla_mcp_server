@@ -47,7 +47,7 @@ def _skip_if_drawings_selected():
     Skip the test if Tekla's Document Manager currently has a drawing selected.
 
     Tools that take an optional `marks` list fall back to the Document
-    Manager's current selection when `marks` is omitted or empty - so a
+    Manager's current selection when `marks` is omitted - so a
     "no marks and nothing selected" test only proves its point when nothing
     is selected. The Tekla Open API's `DrawingSelector` exposes only
     `GetSelected()`, with no way to clear the selection from code, so this
@@ -152,6 +152,36 @@ class TestGetDrawingsProperties:
         assert drawing["revision_mark"] is None or isinstance(drawing["revision_mark"], str)
         # User-defined attributes must always be present as a dict
         assert isinstance(drawing["user_properties"], dict)
+
+
+class TestEmptyMarks:
+    """An empty `marks` list acts on no drawing, even when drawings are selected."""
+
+    @pytest.fixture(autouse=True)
+    def ensure_no_open_drawing(self):
+        """Print, export and the DXF checks require no drawing to be open."""
+        handler = TeklaDrawingHandler()
+        if handler.get_active_drawing() is not None:
+            handler.close_active_drawing(save=False)
+        yield
+
+    @pytest.mark.parametrize(
+        ("tool", "kwargs", "verb"),
+        [
+            (get_drawings_properties, {}, "read"),
+            (set_drawings_properties, {"title1": "MCP_TEST_TITLE1"}, "updated"),
+            (set_drawings_issue_state, {"action": "issue"}, "issued"),
+            (update_drawings, {}, "updated"),
+            (print_drawings, {}, "printed"),
+            (export_drawings, {}, "exported"),
+            (check_drawing_collisions, {}, "checked"),
+            (check_for_unattached_dimensions, {}, "checked"),
+        ],
+    )
+    def test_empty_marks_do_nothing(self, tool, kwargs, verb):
+        sc = tool(marks=[], **kwargs).structured_content
+        assert sc["status"] == "warning"
+        assert sc["message"] == f"No drawing marks given, nothing {verb}"
 
 
 class TestPrintDrawings:
@@ -637,12 +667,13 @@ class TestDeleteClouds:
         result = delete_clouds()
         assert result.structured_content["status"] == "error"
 
-    def test_empty_view_keys_processes_all_views(self, cu_mark):
-        """An empty view_keys list processes all views, like omitting it."""
+    def test_empty_view_keys_deletes_nothing(self, cu_mark):
+        """An empty view_keys list deletes nothing and warns, unlike omitting it."""
         open_drawing(mark=cu_mark)
         result = delete_clouds(view_keys=[])
         sc = result.structured_content
-        assert sc["status"] == "success"
+        assert sc["status"] == "warning"
+        assert sc["message"] == "No views given, nothing deleted"
         assert sc["total_found"] == 0
         assert sc["total_deleted"] == 0
         assert sc["total_failed"] == 0
@@ -715,15 +746,16 @@ class TestAlignSectionViews:
         assert isinstance(sc["skipped"], list)
         close_drawing(save=False)
 
-    def test_empty_view_keys_aligns_all(self, cu_mark):
-        """An empty view_keys list aligns all section views, like omitting it."""
+    def test_empty_view_keys_aligns_nothing(self, cu_mark):
+        """An empty view_keys list selects no views: nothing is aligned or skipped, unlike omitting it."""
         open_drawing(mark=cu_mark)
         result = align_section_views(view_keys=[])
         sc = result.structured_content
         assert sc["status"] == "warning"
         assert sc["aligned_count"] == 0
         assert sc["moves"] == []
-        assert isinstance(sc["skipped"], list)
+        assert sc["skipped"] == []
+        assert sc["message"] == "No views given, nothing aligned"
         close_drawing(save=False)
 
     def test_unknown_view_key_errors(self, cu_mark):
@@ -744,6 +776,35 @@ class TestAlignSectionViews:
         sc = result.structured_content
         assert sc["aligned_count"] == 0
         assert any(s["view_key"] == view_key and "not a section view" in s["reason"] for s in sc["skipped"])
+        close_drawing(save=False)
+
+    @pytest.mark.parametrize("mark_fixture", ["assembly_mark", "cu_mark", "ga_mark"])
+    def test_misplaced_section_is_realigned_on_one_axis(self, mark_fixture, request):
+        """A section moved off its projection goes back on the aligned axis only, then counts as already aligned."""
+        open_drawing(mark=request.getfixturevalue(mark_fixture))
+        settled = align_section_views().structured_content
+        candidates = settled["already_aligned"] + settled["moves"]
+        if not candidates:
+            close_drawing(save=False)
+            pytest.skip("No alignable section view in this drawing")
+        name, axis = candidates[0]["view_name"], candidates[0]["axis"]
+
+        def view_named():
+            return next(v for v in get_drawing_views().structured_content["views"] if v["name"] == name)
+
+        moved = move_view(view_key=view_named()["view_key"], dx=7.3 if axis == "x" else 0.0, dy=7.3 if axis == "y" else 0.0)
+        assert moved.structured_content["status"] == "success"
+        before = view_named()
+        sc = align_section_views().structured_content
+        after = view_named()
+
+        move = next(m for m in sc["moves"] if m["view_name"] == name)
+        assert move["delta"] == pytest.approx(-7.3, abs=0.06)
+        # The other axis must not be nudged by the move
+        other = "origin_y" if axis == "x" else "origin_x"
+        assert after[other] == before[other]
+        again = align_section_views().structured_content
+        assert any(e["view_name"] == name for e in again["already_aligned"])
         close_drawing(save=False)
 
 
@@ -1318,13 +1379,22 @@ class TestCheckForUnmarkedObjects:
         assert sc["categories_checked"]
         close_drawing(save=False)
 
-    def test_empty_view_keys_checks_every_non_sheet_view(self, assembly_mark):
-        """An empty view_keys list checks every non-sheet view, like omitting it."""
+    def test_omitted_view_keys_checks_every_non_sheet_view(self, assembly_mark):
+        """Omitting view_keys checks every non-sheet view."""
         open_drawing(mark=assembly_mark)
         views = get_drawing_views().structured_content["views"]
         non_sheet_keys = {v["view_key"] for v in views if not v["is_sheet"]}
-        sc = check_for_unmarked_objects(view_keys=[]).structured_content
+        sc = check_for_unmarked_objects().structured_content
         assert set(sc["view_keys_checked"]) == non_sheet_keys
+        close_drawing(save=False)
+
+    def test_empty_view_keys_checks_nothing(self, assembly_mark):
+        """An empty view_keys list checks no view and warns."""
+        open_drawing(mark=assembly_mark)
+        sc = check_for_unmarked_objects(view_keys=[]).structured_content
+        assert sc["status"] == "warning"
+        assert sc["message"] == "No views given, nothing checked"
+        assert sc["view_keys_checked"] == []
         close_drawing(save=False)
 
     def test_duplicate_view_keys_are_not_double_counted(self, assembly_mark):

@@ -1083,6 +1083,22 @@ def test_clear_elements_udas_specific(model_objects):
     assert result.structured_content["cleared_udas_count"] == 1
 
 
+def test_clear_elements_udas_empty_list_clears_nothing(model_objects):
+    """An empty `uda_names` list clears no UDA and warns, unlike omitting it."""
+    TeklaModel.select_objects([model_objects["test_wall1"]])
+    set_elements_properties(user_properties={"MCP_TEST_UDA_KEEP": "Kept"})
+
+    TeklaModel.select_objects([model_objects["test_wall1"]])
+    result = clear_elements_udas(uda_names=[])
+
+    assert result.structured_content["status"] == "warning"
+    assert result.structured_content["message"] == "No UDA names given, nothing cleared"
+    assert result.structured_content["cleared_udas_count"] == 0
+
+    TeklaModel.select_objects([model_objects["test_wall1"]])
+    assert clear_elements_udas(uda_names=["MCP_TEST_UDA_KEEP"]).structured_content["cleared_udas_count"] == 1
+
+
 def test_get_elements_coordinates_beam(model_objects):
     """Get coordinates for a placed beam (test_slab1 is a beam-typed object)."""
     TeklaModel.select_objects([model_objects["test_slab1"]])

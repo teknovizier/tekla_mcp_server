@@ -18,6 +18,7 @@ from tekla_mcp_server.geometry import (
     beside_offset,
     box_gap,
     box_sample_points,
+    find_box_overlaps,
     join_section_group,
     points_reach_box,
     orientation,
@@ -623,3 +624,30 @@ class TestSticksOut:
     )
     def test_frame_on_sheet(self, frame, expected):
         assert sticks_out(frame, self.SHEET) is expected
+
+
+class TestFindBoxOverlaps:
+    def test_lists_every_box_a_key_overlaps(self):
+        boxes = {
+            "moved": BBox(0, 0, 100, 50),
+            "a": BBox(90, 10, 150, 40),
+            "b": BBox(-20, 40, 10, 80),
+            "far": BBox(500, 500, 600, 600),
+        }
+        assert find_box_overlaps(["moved"], boxes) == {"moved": ["a", "b"]}
+
+    def test_key_without_overlap_is_omitted(self):
+        boxes = {"moved": BBox(0, 0, 10, 10), "far": BBox(50, 50, 60, 60)}
+        assert find_box_overlaps(["moved"], boxes) == {}
+
+    def test_touching_edges_do_not_overlap(self):
+        # A section placed flush against its neighbour is not on top of it
+        boxes = {"moved": BBox(0, 0, 10, 10), "right": BBox(10, 0, 20, 10), "above": BBox(0, 10, 10, 20)}
+        assert find_box_overlaps(["moved"], boxes) == {}
+
+    def test_box_does_not_overlap_itself(self):
+        assert find_box_overlaps(["only"], {"only": BBox(0, 0, 10, 10)}) == {}
+
+    def test_two_moved_boxes_report_each_other(self):
+        boxes = {"s1": BBox(0, 0, 10, 10), "s2": BBox(5, 5, 15, 15)}
+        assert find_box_overlaps(["s1", "s2"], boxes) == {"s1": ["s2"], "s2": ["s1"]}

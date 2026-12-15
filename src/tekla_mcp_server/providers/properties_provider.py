@@ -16,7 +16,7 @@ from pydantic import Field
 from tekla_mcp_server.config import get_tolerance
 from tekla_mcp_server.init import logger
 from tekla_mcp_server.uda import Uda
-from tekla_mcp_server.utils import mcp_handler
+from tekla_mcp_server.utils import flag_empty_scope, mcp_handler
 from tekla_mcp_server.tekla.wrappers.model import TeklaModel
 from tekla_mcp_server.tekla.wrappers.model_object import (
     BoundingBox,
@@ -1057,12 +1057,10 @@ def compare_elements(
 @properties_provider.tool(tags={"properties"}, annotations={"readOnlyHint": False, "destructiveHint": True})
 @mcp_handler(scope="tool")
 def clear_elements_udas(
-    uda_names: Annotated[list[str], Field(description="List of specific UDA names to clear")] = [],
+    uda_names: Annotated[list[str] | None, Field(description="UDA names to clear. Omit for all UDAs, empty for none")] = None,
 ) -> ToolResult:
     """
     Clears user-defined attributes (UDAs) from selected Tekla objects: parts, assemblies, reinforcement, bolt groups, welds and IFC reference objects.
-
-    If the list of specific UDA names is not provided, clears all UDAs.
 
     ## EXAMPLES
     # Clear all UDAs from selected elements
@@ -1085,7 +1083,7 @@ def clear_elements_udas(
             if not user_props:
                 continue
 
-            target_keys = [k for k in uda_names if k in user_props] if uda_names else list(user_props.keys())
+            target_keys = list(user_props.keys()) if uda_names is None else [k for k in uda_names if k in user_props]
             if not target_keys:
                 continue
 
@@ -1139,7 +1137,7 @@ def clear_elements_udas(
     }
     if commit_success is not None:
         result["commit_success"] = commit_success
-    return ToolResult(structured_content=result)
+    return ToolResult(structured_content=flag_empty_scope(result, uda_names, "No UDA names given, nothing cleared"))
 
 
 @properties_provider.tool(tags={"properties"}, annotations={"readOnlyHint": True, "destructiveHint": False})

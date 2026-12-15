@@ -720,30 +720,42 @@ def detect_section_parents(views: list[TeklaDrawingView]) -> dict[str, tuple[str
         is carried through so callers (e.g. `compute_section_alignment`) need
         not re-enumerate the parent's drawing objects to recover it.
     """
+    parents: dict[str, tuple[str, SectionMark]] = {}
+    for view_key, candidates in find_section_mark_owners(views).items():
+        if len(candidates) > 1:
+            logger.warning("Section view '%s' matches section marks in %d views %s, using the first", view_key, len(candidates), [owner_key for owner_key, _ in candidates])
+        parents[view_key] = candidates[0]
+    return parents
+
+
+def find_section_mark_owners(views: list[TeklaDrawingView]) -> dict[str, list[tuple[str, SectionMark]]]:
+    """
+    Map each section view to every view holding a section mark of its name.
+
+    More than one candidate means the parent is ambiguous, for example after a mark
+    was copied or renamed by hand.
+
+    Args:
+        views: List of TeklaDrawingView wrappers
+
+    Returns:
+        Dict of section_view_key -> (owner_view_key, section_mark) candidates,
+        only for section views with at least one candidate
+    """
     # mark_name -> (view_key, mark) pairs for views holding a mark of that name
     mark_owners: dict[str, list[tuple[str, SectionMark]]] = {}
     for v in views:
         for name, mark in v.get_section_marks():
             mark_owners.setdefault(name, []).append((v.view_key, mark))
 
-    parents: dict[str, tuple[str, SectionMark]] = {}
+    owners: dict[str, list[tuple[str, SectionMark]]] = {}
     for v in views:
         if v.view_type != "SectionView" or not v.name:
             continue
         candidates = [(owner_key, mark) for owner_key, mark in mark_owners.get(v.name, []) if owner_key != v.view_key]
-        if not candidates:
-            continue
-        if len(candidates) > 1:
-            logger.warning(
-                "Section view '%s' (name '%s') matches section marks in %d views %s; using the first (%s)",
-                v.view_key,
-                v.name,
-                len(candidates),
-                [owner_key for owner_key, _ in candidates],
-                candidates[0][0],
-            )
-        parents[v.view_key] = candidates[0]
-    return parents
+        if candidates:
+            owners[v.view_key] = candidates
+    return owners
 
 
 def compute_section_alignment(child_view: TeklaDrawingView, parent_view: TeklaDrawingView, mark: SectionMark) -> tuple[str, float] | None:
@@ -752,7 +764,9 @@ def compute_section_alignment(child_view: TeklaDrawingView, parent_view: TeklaDr
 
     A horizontal cut aligns X, a vertical cut aligns Y. Alignment shifts
     the section view's origin on the cut axis so the cut midpoint projects
-    to the same sheet position in both views.
+    to the same sheet position in both views. The midpoint goes through the
+    model into the section's own coordinates, so different scales and view
+    coordinate systems are handled.
 
     Args:
         child_view: TeklaDrawingView for the section view.
@@ -770,15 +784,10 @@ def compute_section_alignment(child_view: TeklaDrawingView, parent_view: TeklaDr
     if lp is None or rp is None:
         return None
 
-    if abs(lp.X - rp.X) > abs(lp.Y - rp.Y):
-        # Horizontal cut: the views project along X
-        mid = (lp.X + rp.X) / 2.0
-        target = parent_view.origin_x + mid / parent_view.scale
-        current = child_view.origin_x + mid / child_view.scale
-        return ("x", target - current)
-    else:
-        # Vertical cut: the views project along Y
-        mid = (lp.Y + rp.Y) / 2.0
-        target = parent_view.origin_y + mid / parent_view.scale
-        current = child_view.origin_y + mid / child_view.scale
-        return ("y", target - current)
+    axis = "x" if abs(lp.X - rp.X) > abs(lp.Y - rp.Y) else "y"
+    mid_x, mid_y = (lp.X + rp.X) / 2.0, (lp.Y + rp.Y) / 2.0
+    child_x, child_y = child_view.to_view_coords(parent_view.from_view_coords(mid_x, mid_y))
+    target = parent_view.to_sheet(mid_x, mid_y)
+    current = child_view.to_sheet(child_x, child_y)
+    i = 0 if axis == "x" else 1
+    return (axis, target[i] - current[i])

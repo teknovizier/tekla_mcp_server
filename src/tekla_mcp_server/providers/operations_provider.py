@@ -21,7 +21,7 @@ from tekla_mcp_server.config import get_tolerance, get_advanced_option_directori
 from tekla_mcp_server.init import logger
 from tekla_mcp_server.models import AttachmentPair
 from tekla_mcp_server.geometry import EPSILON, FloatArray, OrientedBox, aabb, aabb_gap, axis_overlap, box_gap, box_sample_points, orientation, relation, search_extents, sides
-from tekla_mcp_server.utils import mcp_handler, build_report_filename, normalize_guid, resolve_model_relative_dir
+from tekla_mcp_server.utils import flag_empty_scope, mcp_handler, build_report_filename, normalize_guid, resolve_model_relative_dir
 from tekla_mcp_server.tekla.clash_check import TeklaClashCheckHandler
 from tekla_mcp_server.tekla.wrappers.model import TeklaModel
 from tekla_mcp_server.tekla.wrappers.model_object import (
@@ -1521,7 +1521,7 @@ def _resolve_nearby_sources(guids: list[str] | None, mode: str) -> tuple[list[Te
     Turn the given GUIDs, or the current selection, into deduplicated sources.
 
     Args:
-        guids: Source GUIDs, None or empty for the current selection
+        guids: Source GUIDs, None for the current selection. An empty list gives no sources
         mode: 'part' or 'assembly'
 
     Returns:
@@ -1530,9 +1530,12 @@ def _resolve_nearby_sources(guids: list[str] | None, mode: str) -> tuple[list[Te
     Raises:
         ValueError: If nothing is selected, nothing is usable, or more than the source cap remain.
     """
+    if guids == []:
+        # An empty list never falls back to the selection
+        return [], []
     model = TeklaModel()
     skipped: list[dict[str, Any]] = []
-    if guids:
+    if guids is not None:
         found, _, missing = model.resolve_guids(guids)
         skipped += [{"guid": guid, "type": None, "reason": "not_found"} for guid in missing]
         raw_objects = list(found)
@@ -1814,7 +1817,7 @@ def _find_nearby(
 @operations_provider.tool(tags={"operations"}, annotations={"readOnlyHint": True, "destructiveHint": False})
 @mcp_handler(scope="tool")
 def find_nearby_elements(
-    guids: Annotated[list[str] | None, Field(description="GUIDs to check. Empty means the current selection. Max 20 sources", max_length=_NEARBY_MAX_GUIDS)] = None,
+    guids: Annotated[list[str] | None, Field(description="GUIDs to check. Omit for the current selection, empty for none. Max 20 sources", max_length=_NEARBY_MAX_GUIDS)] = None,
     mode: Annotated[Literal["part", "assembly"], Field(description="'part': find parts near parts. 'assembly': find cast units near cast units")] = "part",
     radius_mm: Annotated[float, Field(description="How far to search, in mm", ge=0.0, le=5000.0)] = 100.0,
     limit: Annotated[int, Field(description="Max neighbours per element in one page, closest first", ge=1, le=50)] = 20,
@@ -1853,24 +1856,25 @@ def find_nearby_elements(
     if filter_name:
         require_selection_filter(filter_name)
     sources, skipped = _resolve_nearby_sources(guids, mode)
-    with WorkPlaneScope(TeklaModel()) as handler:
-        entries = _find_nearby(sources, mode, handler, radius_mm, limit, offset, touch_tolerance_mm, include_embeds, skip_own_assembly, filter_name or None, skipped)
+    entries: list[dict[str, Any]] = []
+    if sources:
+        with WorkPlaneScope(TeklaModel()) as handler:
+            entries = _find_nearby(sources, mode, handler, radius_mm, limit, offset, touch_tolerance_mm, include_embeds, skip_own_assembly, filter_name or None, skipped)
 
     logger.info("find_nearby_elements(%s): sources=%d, skipped=%d, radius=%.1f", mode, len(entries), len(skipped), radius_mm)
-    return ToolResult(
-        structured_content={
-            "status": "partial" if skipped else "success",
-            "geometry_basis": "oriented_boxes",
-            "mode": mode,
-            "radius_mm": radius_mm,
-            "touch_tolerance_mm": touch_tolerance_mm,
-            "filter_name": filter_name,
-            "limit": limit,
-            "has_more": any(entry["has_more"] for entry in entries),
-            "sources": entries,
-            "skipped": skipped,
-        }
-    )
+    result: dict[str, Any] = {
+        "status": "partial" if skipped else "success",
+        "geometry_basis": "oriented_boxes",
+        "mode": mode,
+        "radius_mm": radius_mm,
+        "touch_tolerance_mm": touch_tolerance_mm,
+        "filter_name": filter_name,
+        "limit": limit,
+        "has_more": any(entry["has_more"] for entry in entries),
+        "sources": entries,
+        "skipped": skipped,
+    }
+    return ToolResult(structured_content=flag_empty_scope(result, guids, "No GUIDs given, nothing checked"))
 
 
 @operations_provider.tool(tags={"operations"}, annotations={"readOnlyHint": True, "destructiveHint": False})
