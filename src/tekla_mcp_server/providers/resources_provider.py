@@ -14,7 +14,7 @@ from tekla_mcp_server.config import get_config
 from tekla_mcp_server.filter_fields import CATEGORIES, FIELDS, OBJECT_TYPES, OPS_BY_KIND
 from tekla_mcp_server.init import logger
 from tekla_mcp_server.models import element_type_name
-from tekla_mcp_server.tekla.loader import Grid
+from tekla_mcp_server.tekla.loader import Grid, ViewHandler
 from tekla_mcp_server.tekla.wrappers.model import TeklaModel
 from tekla_mcp_server.tekla.utils import get_all_materials, get_all_rebar_items, get_macros, get_available_attribute_files, get_report_templates
 from tekla_mcp_server.utils import build_grid_axis, json_resource, mcp_handler
@@ -216,6 +216,32 @@ def get_grid_list() -> ResourceResult:
         )
     logger.debug("Retrieved %d grids", len(grid_data))
     return json_resource({"grids": grid_data})
+
+
+@resources_provider.resource("tekla://views")
+@mcp_handler(scope="resource")
+def get_model_view_list() -> ResourceResult:
+    """
+    Returns all model views in the current Tekla model and whether each one is open.
+    """
+    visible_ids = set()
+    visible_enum = ViewHandler.GetVisibleViews()
+    while visible_enum.MoveNext():
+        visible_ids.add(visible_enum.Current.Identifier.ID)
+
+    view_data = []
+    view_enum = ViewHandler.GetAllViews()
+    while view_enum.MoveNext():
+        view = view_enum.Current
+        view_data.append(
+            {
+                "name": view.Name,
+                "is_visible": view.Identifier.ID in visible_ids,
+                "view_filter": view.ViewFilter,
+            }
+        )
+    logger.debug("Retrieved %d model views, %d visible", len(view_data), len(visible_ids))
+    return json_resource({"views": view_data})
 
 
 @resources_provider.resource("tekla://reference_models")

@@ -104,6 +104,7 @@ Optional lists that pick what a tool acts on (`marks`, `view_keys`, `guids`, `ud
 | `tekla://filters/fields` | The fields, operators and object types you can use in filters |
 | `tekla://phases` | All phases in the current model (number, name, comment) and the active phase number |
 | `tekla://grids` | Rectangular grid data: guid, name, X/Y/Z axes with coordinates and labels |
+| `tekla://views` | All model views: name, whether is visible and view_filter |
 | `tekla://reference_models` | Reference models in the current model: guid, title, file_name and all revisions oldest first (id, time, file_name, is_current) |
 | `tekla://connection_status` | Current Tekla connection status: connected (bool), message |
 
