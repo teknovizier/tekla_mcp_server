@@ -109,9 +109,12 @@ from tekla_mcp_server.tekla.loader import (
     BoltGroup,
     CastUnitDrawing,
     Cloud,
+    CurvedSectionMark,
+    DetailMark,
     DrawingColors,
     DrawingConnection,
     DrawingModelObject,
+    LevelMark,
     ModelObject,
     Operation,
     Part,
@@ -119,6 +122,7 @@ from tekla_mcp_server.tekla.loader import (
     RebarMesh,
     RebarStrand,
     SinglePartDrawing,
+    SectionMark,
     SingleRebar,
     StraightDimension,
     StraightDimensionSet,
@@ -2205,75 +2209,158 @@ def set_views_attributes(
     )
 
 
+# Drawing types behind each `object_types` value of `delete_drawing_objects`. View marks (section,
+# detail) are left out on purpose, they belong to their view and are not annotations to clean up
+_VIEW_MARK_TYPES = (SectionMark, CurvedSectionMark, DetailMark)
+_DELETABLE_TYPES: dict[str, tuple[type, ...]] = {
+    "clouds": (Cloud,),
+    "graphics": tuple(t for t in CATEGORY_TYPES["graphics"] if t is not Cloud),
+    "marks": tuple(t for t in CATEGORY_TYPES["marks"] if t not in _VIEW_MARK_TYPES and t is not LevelMark),
+    "level_marks": (LevelMark,),
+    "dimensions": CATEGORY_TYPES["dimensions"],
+    "text": CATEGORY_TYPES["text"],
+}
+
+
 @drawings_provider.tool(tags={"drawings"}, annotations={"readOnlyHint": False, "destructiveHint": True})
 @mcp_handler(scope="tool")
-def delete_clouds(
-    view_keys: Annotated[list[str] | None, Field(description="View keys to clear (from `get_drawing_views`). Omit for all views including the sheet view, empty for none")] = None,
+def delete_drawing_objects(
+    object_types: Annotated[
+        list[Literal["clouds", "dimensions", "marks", "level_marks", "text", "graphics"]],
+        Field(
+            description="Object kinds to consider, empty for none. 'graphics' means lines and shapes without clouds. 'level_marks' are separate from 'marks' and have no criteria. Section and detail marks are never deleted"
+        ),
+    ],
+    view_keys: Annotated[
+        list[str] | None,
+        Field(
+            description="View keys to clean (from `get_drawing_views`). Omit for all views including the sheet view, empty for none. The sheet view covers only the objects placed on the sheet itself, not those of its views"
+        ),
+    ] = None,
+    content_filter: Annotated[
+        dict[str, Any] | StringFilterOption | None,
+        Field(
+            description="Keep only `text` and `marks` whose displayed text matches (as in `get_view_annotations`), e.g. {'conditions': {'match_type': 'Contains', 'value': 'TBC'}}. Only valid when `object_types` has no other kind. Objects without readable text, such as level marks and weld marks, never match"
+        ),
+    ] = None,
+    target_guids: Annotated[
+        list[str] | None,
+        Field(description="Keep only `marks` pointing at one of these model object GUIDs (e.g. from `get_elements_properties`). Marks whose target cannot be resolved never match. Empty for none"),
+    ] = None,
+    confirm_all: Annotated[bool, Field(description="Required when the criteria match every object of the chosen kinds (more than one), which includes giving no criterion")] = False,
+    max_listed: Annotated[int, Field(description="Max deleted objects listed in the result. This does not limit the deletion, every matching object is deleted", ge=1)] = 200,
 ) -> ToolResult:
     """
-    Delete all clouds from the active drawing, including the sheet view.
+    Delete drawing objects that match all the given criteria.
+
+    There is no preview and no undo, so read the objects first with `get_view_annotations`. After a real mark
+    is deleted, Tekla's marking command cannot mark that part again until the drawing is reopened.
     """
     handler = TeklaDrawingHandler()
     drawing = handler.require_active_drawing()
 
-    if view_keys is not None:
-        index = handler.index_views_by_key()
-        missing = [k for k in view_keys if k not in index]
-        if missing:
-            raise ValueError(f"View(s) not found: {missing}. Use `get_drawing_views` to list valid keys.")
-        views = [index[k] for k in view_keys]
-    else:
-        views = handler.get_drawing_views()
+    content_filter = to_filter_option(content_filter, StringFilterOption)
+    guids = {normalize_guid(g) for g in target_guids} if target_guids is not None else None
 
-    view_results: list[dict[str, Any]] = []
-    total_found = 0
-    total_deleted = 0
-    total_failed = 0
+    # A criterion is only meaningful for the kinds that carry the data it tests
+    for name, given, supported in (("content_filter", content_filter is not None, ("text", "marks")), ("target_guids", guids is not None, ("marks",))):
+        unsupported = [t for t in object_types if given and t not in supported]
+        if unsupported:
+            raise ValueError(f"`{name}` only applies to {list(supported)}. Remove {unsupported} from `object_types` or drop the criterion.")
 
-    for tekla_view in views:
-        to_delete = tekla_view.get_all_objects([Cloud])
-        if to_delete is None:
-            continue
+    index = handler.index_views_by_key()
+    keys = list(index) if view_keys is None else view_keys
+    missing = [k for k in keys if k not in index]
+    if missing:
+        raise ValueError(f"View(s) not found: {missing}. Use `get_drawing_views` to list valid keys.")
 
-        total_found += len(to_delete)
-        if not to_delete:
-            continue
+    model = TeklaModel()
+    matches: list[tuple[str, str, Any, dict[str, Any]]] = []
+    unresolved_targets = 0
+    scanned = 0
+    for view_key in dict.fromkeys(keys):
+        view = index[view_key]
+        for category in dict.fromkeys(object_types):
+            objects = view.get_all_objects(list(_DELETABLE_TYPES[category]))
+            if objects is None:
+                raise RuntimeError(f"Failed to enumerate objects in view '{view_key}'. The view state may be corrupted or the connection lost.")
+            for obj in objects:
+                # The sheet view also lists the objects of its views, those are deleted through their own view
+                if view.is_sheet and not obj.GetView().IsSheet:
+                    continue
+                # A dimension set owns its dimensions, deleting the set removes them too
+                if isinstance(obj, StraightDimension) and obj.GetDimensionSet() is not None:
+                    continue
+                scanned += 1
+                info: dict[str, Any] = {"type": type(obj).__name__, "category": category}
+                if category in ("text", "marks"):
+                    # Resolving a mark target is a model lookup, only needed to filter on it or to list the object in the result
+                    needs_target = guids is not None or len(matches) < max_listed
+                    info = extract_annotation_content(obj, category, model if needs_target else None)
+                if content_filter is not None:
+                    # No text, or the "N/A" placeholder of level and weld marks, so a negative match must not pick it up
+                    text = info.get("content")
+                    if not text or text == "N/A" or not matches_string_filter(text, content_filter):
+                        continue
+                if guids is not None:
+                    target = info.get("target_guid")
+                    if target is None:
+                        unresolved_targets += 1
+                        continue
+                    if normalize_guid(target) not in guids:
+                        continue
+                matches.append((view_key, category, obj, info))
 
-        deleted = 0
-        failed = 0
-        for obj in to_delete:
-            try:
-                if obj.Delete():
-                    deleted += 1
-                else:
-                    failed += 1
-            except Exception as e:
-                logger.warning("Cloud.Delete() raised in view '%s': %s", tekla_view.view_key, e)
+    # Without a real criterion, or with one that selects everything, a wrong call would empty the views
+    if len(matches) > 1 and len(matches) == scanned and not confirm_all:
+        raise ValueError(f"The criteria match all {scanned} object(s) of the chosen kinds, nothing was deleted. Pass `confirm_all` to proceed.")
+
+    counts_by_type: dict[str, int] = {}
+    for _, kind, _, _ in matches:
+        counts_by_type[kind] = counts_by_type.get(kind, 0) + 1
+
+    deleted = 0
+    failed = 0
+    for view_key, _, obj, _ in matches:
+        try:
+            if obj.Delete():
+                deleted += 1
+            else:
+                logger.warning("Delete() returned False for %s in view '%s'", type(obj).__name__, view_key)
                 failed += 1
+        except Exception as e:
+            logger.warning("Delete() raised for %s in view '%s': %s", type(obj).__name__, view_key, e)
+            failed += 1
+    if deleted > 0 and not drawing.commit_changes():
+        raise RuntimeError(f"CommitChanges() failed after deleting {deleted} object(s). The drawing editor may not reflect the changes.")
 
-        total_deleted += deleted
-        total_failed += failed
-        view_results.append(
-            {
-                "view_key": tekla_view.view_key,
-                "deleted_count": deleted,
-                "failed_count": failed,
-            }
-        )
-
-    if total_deleted > 0 and not drawing.commit_changes():
-        raise RuntimeError(f"CommitChanges() failed after deleting {total_deleted} cloud(s). The drawing editor may not reflect the changes.")
-
-    status = "success" if total_failed == 0 else "partial" if total_deleted else "error"
-    logger.info("delete_clouds: found=%d deleted=%d failed=%d", total_found, total_deleted, total_failed)
+    status = "success" if failed == 0 else "partial" if deleted else "error"
+    logger.info(
+        "delete_drawing_objects: views=%s types=%s content_filter=%s target_guids=%s matched=%d deleted=%d failed=%d",
+        keys,
+        object_types,
+        content_filter,
+        None if guids is None else len(guids),
+        len(matches),
+        deleted,
+        failed,
+    )
     result: dict[str, Any] = {
         "status": status,
-        "total_found": total_found,
-        "total_deleted": total_deleted,
-        "total_failed": total_failed,
-        "views": view_results,
+        "matched_count": len(matches),
+        "deleted_count": deleted,
+        "failed_count": failed,
+        "counts_by_type": counts_by_type,
+        "returned_count": min(len(matches), max_listed),
+        "objects": [{"view_key": view_key, **info} for view_key, _, _, info in matches[:max_listed]],
+        "max_listed": max_listed,
+        "has_more": len(matches) > max_listed,
     }
-    return ToolResult(structured_content=flag_empty_scope(result, view_keys, "No views given, nothing deleted"))
+    if guids is not None:
+        result["unresolved_targets"] = unresolved_targets
+    flag_empty_scope(result, view_keys, "No views given, nothing deleted")
+    flag_empty_scope(result, target_guids, "No GUIDs given, nothing deleted")
+    return ToolResult(structured_content=flag_empty_scope(result, object_types, "No object types given, nothing deleted"))
 
 
 @drawings_provider.tool(tags={"drawings"}, annotations={"readOnlyHint": False, "destructiveHint": True})

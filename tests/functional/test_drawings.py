@@ -23,7 +23,7 @@ from tekla_mcp_server.providers.drawings_provider import (
     close_drawing,
     create_drawings,
     create_section_view,
-    delete_clouds,
+    delete_drawing_objects,
     delete_views,
     export_drawings,
     get_drawings,
@@ -39,10 +39,19 @@ from tekla_mcp_server.providers.drawings_provider import (
     set_views_attributes,
     update_drawings,
 )
-from tekla_mcp_server.tekla.loader import Assembly, AssemblyDrawing, CastUnitDrawing, ModelObject, Operation, Part, SinglePartDrawing
+from tekla_mcp_server.tekla.drawing_utils import extract_annotation_content
+from tekla_mcp_server.tekla.loader import Assembly, AssemblyDrawing, CastUnitDrawing, DrawingText, Mark, ModelObject, Operation, Part, Point, SinglePartDrawing
 from tekla_mcp_server.tekla.wrappers.drawing_handler import TeklaDrawingHandler
 from tekla_mcp_server.tekla.wrappers.model import TeklaModel
 from tekla_mcp_server.utils import normalize_guid, resolve_model_relative_dir
+
+
+def _delete_all_clouds():
+    """
+    Delete every cloud in the active drawing, so a scratch drawing stays clean.
+    """
+    view_keys = [v["view_key"] for v in get_drawing_views().structured_content["views"]]
+    delete_drawing_objects(view_keys=view_keys, object_types=["clouds"], confirm_all=True)
 
 
 def _skip_if_drawings_selected():
@@ -654,8 +663,8 @@ class TestDeleteViews:
         close_drawing(save=False)
 
 
-class TestDeleteClouds:
-    """Tests for delete_clouds function."""
+class TestDeleteDrawingObjects:
+    """Tests for delete_drawing_objects function."""
 
     @pytest.fixture(autouse=True)
     def ensure_no_open_drawing(self):
@@ -665,60 +674,159 @@ class TestDeleteClouds:
             handler.close_active_drawing()
         yield
 
+    @staticmethod
+    def _insert_text(view_key: str, text: str) -> None:
+        """Insert a text into a view of the active drawing."""
+        handler = TeklaDrawingHandler()
+        view = handler.get_view_by_key(view_key)
+        assert DrawingText(view.view, Point(0, 0, 0), text).Insert()
+        assert handler.require_active_drawing().commit_changes()
+
+    @staticmethod
+    def _count_texts(view_key: str, text: str) -> int:
+        """Count the texts of a view that contain the given string."""
+        view = TeklaDrawingHandler().get_view_by_key(view_key)
+        return sum(1 for t in view.get_all_objects([DrawingText]) if text in t.TextString)
+
+    @staticmethod
+    def _model_view_key() -> str:
+        """Return the key of the first non-sheet view of the active drawing."""
+        views = get_drawing_views().structured_content["views"]
+        keys = [v["view_key"] for v in views if not v["is_sheet"]]
+        if not keys:
+            pytest.skip("No non-sheet views available")
+        return keys[0]
+
     def test_no_open_drawing_raises(self):
         """Raises when no drawing is open."""
-        result = delete_clouds()
+        result = delete_drawing_objects(view_keys=["x"], object_types=["clouds"])
         assert result.structured_content["status"] == "error"
-
-    def test_empty_view_keys_deletes_nothing(self, cu_mark):
-        """An empty view_keys list deletes nothing and warns, unlike omitting it."""
-        open_drawing(mark=cu_mark)
-        result = delete_clouds(view_keys=[])
-        sc = result.structured_content
-        assert sc["status"] == "warning"
-        assert sc["message"] == "No views given, nothing deleted"
-        assert sc["total_found"] == 0
-        assert sc["total_deleted"] == 0
-        assert sc["total_failed"] == 0
-        assert sc["views"] == []
-        close_drawing(save=False)
 
     def test_invalid_view_key_rejected(self, cu_mark):
         """A non-existent view_key is rejected."""
         open_drawing(mark=cu_mark)
-        result = delete_clouds(view_keys=["MCP_NONEXISTENT_VIEW"])
+        result = delete_drawing_objects(view_keys=["MCP_NONEXISTENT_VIEW"], object_types=["clouds"])
         assert result.structured_content["status"] == "error"
         close_drawing(save=False)
 
-    def test_no_clouds_returns_success(self, cu_mark):
-        """Drawing with no clouds returns success with zero counts."""
+    def test_criterion_must_fit_object_types(self, cu_mark):
+        """A criterion that a selected kind cannot be tested on is rejected instead of ignored."""
         open_drawing(mark=cu_mark)
-        result = delete_clouds()
-        sc = result.structured_content
+        key = self._model_view_key()
+        content = {"conditions": {"match_type": "Contains", "value": "MCP_TEST"}}
+        assert delete_drawing_objects(view_keys=[key], object_types=["dimensions"], content_filter=content).structured_content["status"] == "error"
+        assert delete_drawing_objects(view_keys=[key], object_types=["text"], target_guids=["x"]).structured_content["status"] == "error"
+        assert delete_drawing_objects(view_keys=[key], object_types=["level_marks"], content_filter=content).structured_content["status"] == "error"
+        close_drawing(save=False)
+
+    def test_delete_matching_everything_needs_confirmation(self, cu_mark):
+        """With no criterion every text matches, so the run is refused unless `confirm_all` is set."""
+        open_drawing(mark=cu_mark)
+        key = self._model_view_key()
+        self._insert_text(key, "MCP_TEST_ALL_A")
+        self._insert_text(key, "MCP_TEST_ALL_B")
+        result = delete_drawing_objects(view_keys=[key], object_types=["text"])
+        assert result.structured_content["status"] == "error"
+        assert self._count_texts(key, "MCP_TEST_ALL_") == 2
+        close_drawing(save=False)
+
+    def test_delete_matching_text_only(self, cu_mark):
+        """Only the text matching the criterion is deleted."""
+        open_drawing(mark=cu_mark)
+        key = self._model_view_key()
+        self._insert_text(key, "MCP_TEST_REMOVE")
+        self._insert_text(key, "MCP_TEST_KEEP")
+        remove = {"conditions": {"match_type": "Contains", "value": "MCP_TEST_REMOVE"}}
+        sc = delete_drawing_objects(view_keys=[key], object_types=["text"], content_filter=remove).structured_content
         assert sc["status"] == "success"
-        assert sc["total_found"] == 0
-        assert sc["total_deleted"] == 0
-        assert sc["total_failed"] == 0
-        assert sc["views"] == []
+        assert sc["deleted_count"] == 1
+        assert sc["failed_count"] == 0
+        assert sc["returned_count"] == 1
+        assert sc["max_listed"] == 200
+        assert sc["has_more"] is False
+        assert self._count_texts(key, "MCP_TEST_REMOVE") == 0
+        assert self._count_texts(key, "MCP_TEST_KEEP") == 1
         close_drawing(save=False)
 
-    def test_response_has_required_fields(self, cu_mark):
-        """Response always contains the expected keys."""
+    def test_sheet_view_ignores_objects_of_its_views(self, cu_mark):
+        """The sheet view lists the objects of its views but deletes only its own."""
         open_drawing(mark=cu_mark)
-        result = delete_clouds()
-        sc = result.structured_content
-        assert {"status", "total_found", "total_deleted", "total_failed", "views"}.issubset(sc.keys())
+        key = self._model_view_key()
+        sheet_key = next(v["view_key"] for v in get_drawing_views().structured_content["views"] if v["is_sheet"])
+        self._insert_text(key, "MCP_TEST_VIEW_OWNED")
+        content = {"conditions": {"match_type": "Contains", "value": "MCP_TEST_VIEW_OWNED"}}
+        assert delete_drawing_objects(view_keys=[sheet_key], object_types=["text"], content_filter=content).structured_content["matched_count"] == 0
+        assert self._count_texts(key, "MCP_TEST_VIEW_OWNED") == 1
         close_drawing(save=False)
 
-    def test_specific_view_keys_accepted(self, cu_mark):
-        """Passing valid view_keys is accepted and processed."""
+    def test_empty_lists_delete_nothing(self, cu_mark):
+        """Empty `view_keys` or `object_types` act on nothing and warn, unlike omitting `view_keys`."""
         open_drawing(mark=cu_mark)
-        views = get_drawing_views().structured_content["views"]
-        non_sheet_keys = [v["view_key"] for v in views if not v["is_sheet"]]
-        if not non_sheet_keys:
-            pytest.skip("No non-sheet views available")
-        result = delete_clouds(view_keys=non_sheet_keys)
-        assert result.structured_content["status"] in {"success", "partial"}
+        key = self._model_view_key()
+        sc = delete_drawing_objects(view_keys=[], object_types=["clouds"]).structured_content
+        assert sc["status"] == "warning"
+        assert sc["message"] == "No views given, nothing deleted"
+        assert sc["deleted_count"] == 0
+        sc = delete_drawing_objects(view_keys=[key], object_types=[]).structured_content
+        assert sc["status"] == "warning"
+        assert sc["message"] == "No object types given, nothing deleted"
+        close_drawing(save=False)
+
+    def test_omitted_view_keys_covers_all_views(self, cu_mark):
+        """Omitting `view_keys` cleans every view, here a text inserted in a model view."""
+        open_drawing(mark=cu_mark)
+        key = self._model_view_key()
+        self._insert_text(key, "MCP_TEST_ALL_VIEWS")
+        content = {"conditions": {"match_type": "Contains", "value": "MCP_TEST_ALL_VIEWS"}}
+        sc = delete_drawing_objects(object_types=["text"], content_filter=content).structured_content
+        assert sc["deleted_count"] == 1
+        assert self._count_texts(key, "MCP_TEST_ALL_VIEWS") == 0
+        close_drawing(save=False)
+
+    def test_sheet_own_text_deleted_through_sheet_view(self, cu_mark):
+        """A text placed on the sheet itself is deleted through the sheet view."""
+        open_drawing(mark=cu_mark)
+        sheet_key = next(v["view_key"] for v in get_drawing_views().structured_content["views"] if v["is_sheet"])
+        self._insert_text(sheet_key, "MCP_TEST_SHEET_OWNED")
+        content = {"conditions": {"match_type": "Contains", "value": "MCP_TEST_SHEET_OWNED"}}
+        sc = delete_drawing_objects(view_keys=[sheet_key], object_types=["text"], content_filter=content).structured_content
+        assert sc["deleted_count"] == 1
+        assert self._count_texts(sheet_key, "MCP_TEST_SHEET_OWNED") == 0
+        close_drawing(save=False)
+
+    def test_marks_deleted_by_target_guid(self, cu_mark):
+        """Marks pointing at a given model object are deleted and the others stay."""
+        open_drawing(mark=cu_mark)
+        key = self._model_view_key()
+        model = TeklaModel()
+        marks = TeklaDrawingHandler().get_view_by_key(key).get_all_objects([Mark])
+        guids = [extract_annotation_content(m, "marks", model).get("target_guid") for m in marks]
+        target = next((g for g in guids if g), None)
+        if target is None or all(g == target for g in guids):
+            pytest.skip("Need marks pointing at at least two different parts")
+        sc = delete_drawing_objects(view_keys=[key], object_types=["marks"], target_guids=[target]).structured_content
+        assert sc["status"] == "success"
+        assert sc["deleted_count"] == guids.count(target)
+        assert len(TeklaDrawingHandler().get_view_by_key(key).get_all_objects([Mark])) == len(guids) - guids.count(target)
+        close_drawing(save=False)
+
+    def test_empty_target_guids_delete_nothing(self, cu_mark):
+        """An empty `target_guids` list acts on nothing, even with `confirm_all`."""
+        open_drawing(mark=cu_mark)
+        key = self._model_view_key()
+        sc = delete_drawing_objects(view_keys=[key], object_types=["marks"], target_guids=[], confirm_all=True).structured_content
+        assert sc["status"] == "warning"
+        assert sc["deleted_count"] == 0
+        close_drawing(save=False)
+
+    def test_marks_without_resolved_target_never_match(self, cu_mark):
+        """Marks are matched by target GUID, an unknown GUID matches none."""
+        open_drawing(mark=cu_mark)
+        key = self._model_view_key()
+        sc = delete_drawing_objects(view_keys=[key], object_types=["marks"], target_guids=["00000000-0000-0000-0000-000000000000"]).structured_content
+        assert sc["status"] == "success"
+        assert sc["matched_count"] == 0
+        assert "unresolved_targets" in sc
         close_drawing(save=False)
 
 
@@ -1287,7 +1395,7 @@ class TestCheckDrawingCollisions:
         # Clean up any clouds the check drew, so the scratch drawing stays clean
         if sc["clouds_drawn"] > 0:
             open_drawing(mark=cu_mark)
-            delete_clouds()
+            _delete_all_clouds()
             close_drawing(save=True)
 
 
@@ -1337,7 +1445,7 @@ class TestCheckForUnattachedDimensions:
         # Clean up any clouds the check drew, so the scratch drawing stays clean
         if sc["clouds_drawn"] > 0:
             open_drawing(mark=cu_mark)
-            delete_clouds()
+            _delete_all_clouds()
             close_drawing(save=True)
 
 
