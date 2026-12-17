@@ -18,6 +18,7 @@ from tekla_mcp_server.geometry import (
     beside_offset,
     box_gap,
     box_sample_points,
+    edited_contour,
     find_box_overlaps,
     join_section_group,
     points_reach_box,
@@ -31,6 +32,7 @@ from tekla_mcp_server.geometry import (
     section_cut_at,
     section_cut_points,
     segment_distances,
+    shifted_ends,
     smaller_box,
     sticks_out,
     sides,
@@ -651,3 +653,150 @@ class TestFindBoxOverlaps:
     def test_two_moved_boxes_report_each_other(self):
         boxes = {"s1": BBox(0, 0, 10, 10), "s2": BBox(5, 5, 15, 15)}
         assert find_box_overlaps(["s1", "s2"], boxes) == {"s1": ["s2"], "s2": ["s1"]}
+
+
+# Edits of existing elements
+_SQUARE = [(0.0, 0.0, 0.0), (1000.0, 0.0, 0.0), (1000.0, 1000.0, 0.0), (0.0, 1000.0, 0.0)]
+
+
+class TestShiftedEnds:
+    @pytest.mark.parametrize(
+        "start_offset, end_offset, expected",
+        [
+            (None, (0.0, 0.0, 50.0), ((0.0, 0.0, 0.0), (0.0, 0.0, 3050.0))),
+            ((0.0, 0.0, -100.0), None, ((0.0, 0.0, -100.0), (0.0, 0.0, 3000.0))),
+            (None, (0.0, 0.0, -500.0), ((0.0, 0.0, 0.0), (0.0, 0.0, 2500.0))),
+            ((10.0, 20.0, 0.0), (-10.0, 0.0, 5.0), ((10.0, 20.0, 0.0), (-10.0, 0.0, 3005.0))),
+            (None, None, ((0.0, 0.0, 0.0), (0.0, 0.0, 3000.0))),
+        ],
+    )
+    def test_displaces_the_given_ends(self, start_offset, end_offset, expected):
+        assert shifted_ends((0.0, 0.0, 0.0), (0.0, 0.0, 3000.0), start_offset, end_offset) == expected
+
+    def test_rejects_zero_length(self):
+        with pytest.raises(ValueError, match="length"):
+            shifted_ends((0.0, 0.0, 0.0), (0.0, 0.0, 3000.0), None, (0.0, 0.0, -3000.0))
+
+    def test_a_sideways_move_is_not_called_a_reversal(self):
+        with pytest.raises(ValueError, match="turn by 90 degrees"):
+            shifted_ends((0.0, 0.0, 0.0), (1000.0, 0.0, 0.0), None, (-1000.0, 1000.0, 0.0))
+
+    def test_rejects_an_end_moved_past_the_other(self):
+        with pytest.raises(ValueError, match="turn by 90 degrees"):
+            shifted_ends((0.0, 0.0, 0.0), (0.0, 0.0, 3000.0), None, (0.0, 0.0, -3500.0))
+
+
+class TestEditedContour:
+    def test_no_edits_keeps_the_contour(self):
+        assert edited_contour(_SQUARE, [], [], []) == [(i, p) for i, p in enumerate(_SQUARE)]
+
+    def test_moves_a_point(self):
+        edited = edited_contour(_SQUARE, [(2, (300.0, 0.0, 0.0))], [], [])
+        assert edited[2] == (2, (1300.0, 1000.0, 0.0))
+        assert [p for _, p in edited][:2] == _SQUARE[:2]
+
+    def test_moving_two_neighbours_extends_the_edge(self):
+        edited = edited_contour(_SQUARE, [(1, (500.0, 0.0, 0.0)), (2, (500.0, 0.0, 0.0))], [], [])
+        assert [p for _, p in edited] == [(0.0, 0.0, 0.0), (1500.0, 0.0, 0.0), (1500.0, 1000.0, 0.0), (0.0, 1000.0, 0.0)]
+
+    def test_removes_a_point(self):
+        edited = edited_contour(_SQUARE, [], [3], [])
+        assert [s for s, _ in edited] == [0, 1, 2]
+
+    def test_inserts_after_a_point_and_marks_it_new(self):
+        edited = edited_contour(_SQUARE, [], [], [(0, (500.0, 200.0, 0.0))])
+        assert [s for s, _ in edited] == [0, None, 1, 2, 3]
+        assert edited[1][1] == (500.0, 200.0, 0.0)
+
+    def test_inserts_after_the_last_point(self):
+        edited = edited_contour(_SQUARE, [], [], [(3, (200.0, 500.0, 0.0))])
+        assert [s for s, _ in edited] == [0, 1, 2, 3, None]
+
+    def test_inserts_after_a_removed_point(self):
+        edited = edited_contour(_SQUARE, [], [1], [(1, (600.0, 100.0, 0.0))])
+        assert [s for s, _ in edited] == [0, None, 2, 3]
+
+    def test_keeps_several_inserts_after_the_same_point_in_order(self):
+        edited = edited_contour(_SQUARE, [], [], [(0, (300.0, 100.0, 0.0)), (0, (700.0, 100.0, 0.0))])
+        assert [p[0] for _, p in edited[:4]] == [0.0, 300.0, 700.0, 1000.0]
+
+    def test_indices_refer_to_the_current_contour(self):
+        # Removing point 0 does not renumber the move of point 3
+        edited = edited_contour(_SQUARE, [(3, (0.0, 50.0, 0.0))], [0], [])
+        assert edited[-1] == (3, (0.0, 1050.0, 0.0))
+
+    @pytest.mark.parametrize("moves, removes, inserts", [([(4, (1.0, 0.0, 0.0))], [], []), ([], [-1], []), ([], [], [(9, (0.0, 0.0, 0.0))])])
+    def test_rejects_an_index_out_of_range(self, moves, removes, inserts):
+        with pytest.raises(ValueError, match="out of range"):
+            edited_contour(_SQUARE, moves, removes, inserts)
+
+    def test_rejects_leaving_fewer_than_three_points(self):
+        with pytest.raises(ValueError, match="at least 3"):
+            edited_contour(_SQUARE, [], [0, 1], [])
+
+    def test_rejects_a_point_moved_and_removed(self):
+        with pytest.raises(ValueError, match="moved and removed"):
+            edited_contour(_SQUARE, [(1, (1.0, 0.0, 0.0))], [1], [])
+
+    def test_rejects_a_point_removed_twice(self):
+        with pytest.raises(ValueError, match="remove more than once"):
+            edited_contour(_SQUARE, [], [1, 1], [])
+
+    def test_rejects_a_point_moved_twice(self):
+        with pytest.raises(ValueError, match="move more than once"):
+            edited_contour(_SQUARE, [(1, (1.0, 0.0, 0.0)), (1, (2.0, 0.0, 0.0))], [], [])
+
+    def test_rejects_a_collapsed_edge(self):
+        with pytest.raises(ValueError, match="edge shorter"):
+            edited_contour(_SQUARE, [(1, (-1000.0, 0.0, 0.0))], [], [])
+
+    def test_rejects_two_points_meeting_without_being_neighbours(self):
+        # Point 1 lands on point 3, so the contour pinches into a spike
+        with pytest.raises(ValueError, match="apart"):
+            edited_contour(_SQUARE, [(1, (-1000.0, 1000.0, 0.0))], [], [])
+
+    def test_rejects_a_point_off_the_plane(self):
+        with pytest.raises(ValueError, match="off the plane"):
+            edited_contour(_SQUARE, [(2, (0.0, 0.0, 300.0))], [], [])
+
+    def test_rejects_an_inserted_point_off_the_plane(self):
+        with pytest.raises(ValueError, match="off the plane"):
+            edited_contour(_SQUARE, [], [], [(0, (500.0, 200.0, 250.0))])
+
+    def test_the_off_plane_message_states_the_limit(self):
+        with pytest.raises(ValueError, match=r"5\.5 mm off the plane.*limit 1 mm"):
+            edited_contour(_SQUARE, [(2, (0.0, 0.0, 5.5))], [], [])
+
+    def test_rejects_tilting_a_triangle(self):
+        # Any 3 points are coplanar, so only the plane of the current contour can catch this
+        triangle = [(0.0, 0.0, 0.0), (1000.0, 0.0, 0.0), (0.0, 1000.0, 0.0)]
+        with pytest.raises(ValueError, match="off the plane"):
+            edited_contour(triangle, [(2, (0.0, 0.0, 200.0))], [], [])
+
+    def test_accepts_edits_of_a_tilted_plate(self):
+        tilted = [(0.0, 0.0, 0.0), (1000.0, 0.0, 500.0), (1000.0, 1000.0, 500.0), (0.0, 1000.0, 0.0)]
+        edited = edited_contour(tilted, [(1, (200.0, 0.0, 100.0)), (2, (200.0, 0.0, 100.0))], [], [])
+        assert edited[1] == (1, (1200.0, 0.0, 600.0))
+
+    def test_rejects_a_bow_tie(self):
+        # Swapping two corners crosses the edges, which also cancels the area normal
+        with pytest.raises(ValueError, match="cross itself"):
+            edited_contour(_SQUARE, [(1, (0.0, 1000.0, 0.0)), (2, (0.0, -1000.0, 0.0))], [], [])
+
+    def test_rejects_an_inserted_point_that_makes_edges_cross(self):
+        with pytest.raises(ValueError, match="cross itself"):
+            edited_contour(_SQUARE, [], [], [(0, (1500.0, 500.0, 0.0))])
+
+    def test_rejects_a_contour_with_no_area(self):
+        line = [(0.0, 0.0, 0.0), (1000.0, 0.0, 0.0), (2000.0, 0.0, 0.0)]
+        with pytest.raises(ValueError, match="no area"):
+            edited_contour(line, [(1, (0.0, 0.0, 0.0))], [], [])
+
+    def test_edits_a_plate_that_is_already_slightly_warped(self):
+        # 2 mm of warp on one corner must not stop an in-plane move of another corner
+        warped = [(0.0, 0.0, 0.0), (1000.0, 0.0, 0.0), (1000.0, 1000.0, 0.0), (0.0, 1000.0, 2.0)]
+        assert len(edited_contour(warped, [(1, (100.0, 0.0, 0.0))], [], [])) == 4
+
+    def test_edits_a_plate_that_has_a_short_edge_elsewhere(self):
+        pinched = [(0.0, 0.0, 0.0), (1000.0, 0.0, 0.0), (1000.0, 0.5, 0.0), (1000.0, 1000.0, 0.0), (0.0, 1000.0, 0.0)]
+        assert len(edited_contour(pinched, [(0, (-100.0, 0.0, 0.0))], [], [])) == 5

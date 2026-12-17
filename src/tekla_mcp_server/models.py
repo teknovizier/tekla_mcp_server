@@ -1276,6 +1276,26 @@ class OffsetInput(BaseModel):
     dz: float = Field(allow_inf_nan=False, description="Offset in Z direction in object's coordinate system")
 
 
+class DisplacementInput(BaseModel):
+    """Input model for a displacement, the omitted components are 0."""
+
+    dx: float = Field(0.0, allow_inf_nan=False, description="Displacement in X direction (mm)")
+    dy: float = Field(0.0, allow_inf_nan=False, description="Displacement in Y direction (mm)")
+    dz: float = Field(0.0, allow_inf_nan=False, description="Displacement in Z direction (mm)")
+
+
+class ContourPointMove(DisplacementInput):
+    """Input model for displacing one contour point of a plate."""
+
+    index: int = Field(ge=0, description="Index of the contour point, from 0, in the order `get_elements_coordinates` lists them")
+
+
+class ContourPointInsert(PointInput):
+    """Input model for a new contour point of a plate, as an absolute point."""
+
+    after_index: int = Field(ge=0, description="Index of the existing contour point the new point is inserted after")
+
+
 class PositionInput(BaseModel):
     """Input model for beam position settings."""
 

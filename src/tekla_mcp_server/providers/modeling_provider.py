@@ -11,10 +11,14 @@ from pydantic import Field
 from fastmcp.server.providers import LocalProvider
 from fastmcp.tools import ToolResult
 
+from tekla_mcp_server.geometry import edited_contour, shifted_ends
 from tekla_mcp_server.init import logger
 from tekla_mcp_server.models import (
     BeamInput,
     ColumnInput,
+    ContourPointInsert,
+    ContourPointMove,
+    DisplacementInput,
     PanelInput,
     SlabInput,
     BeamType,
@@ -24,7 +28,7 @@ from tekla_mcp_server.models import (
     ElementTypes,
     NumberingSeries,
 )
-from tekla_mcp_server.utils import format_coordinate_string, mcp_handler
+from tekla_mcp_server.utils import format_coordinate_string, format_points, mcp_handler
 from tekla_mcp_server.tekla.wrappers.model_object import (
     TeklaModelObject,
     TeklaAssembly,
@@ -700,6 +704,158 @@ def copy_elements(
     copy_elements(dx=500, dy=500)
     """
     return _move_or_copy_elements(dx, dy, dz, copy=True, work_plane=work_plane)
+
+
+def _read_points(part: TeklaBeam | TeklaContourPlate) -> list[tuple[float, float, float]]:
+    """
+    Read the defining points of a part afresh in the current work plane.
+
+    Args:
+        part: Beam, column, panel or plate
+
+    Returns:
+        Start and end point of a beam, the contour points of a plate
+
+    Raises:
+        RuntimeError: If the object no longer exists in the model
+    """
+    # A Python-side object keeps data from when it was selected, so it is read from the model again
+    if not part.model_object.Select():
+        raise RuntimeError("The object no longer exists in the model")
+    if isinstance(part, TeklaBeam):
+        start, end = part.model_object.StartPoint, part.model_object.EndPoint
+        return [(start.X, start.Y, start.Z), (end.X, end.Y, end.Z)]
+    return [(p.X, p.Y, p.Z) for p in part.model_object.Contour.ContourPoints]
+
+
+def _modify_geometry_of(
+    part: TeklaModelObject,
+    start: DisplacementInput | None,
+    end: DisplacementInput | None,
+    move_points: list[ContourPointMove],
+    insert_points: list[ContourPointInsert],
+    remove_points: list[int],
+) -> str:
+    """
+    Edit the geometry of one part in the current work plane.
+
+    Args:
+        part: Beam, column, panel or plate
+        start: Displacement of the start point, for a linear part
+        end: Displacement of the end point, for a linear part
+        move_points: Contour point displacements, for a plate
+        insert_points: New contour points, for a plate
+        remove_points: Indices of the contour points to drop, for a plate
+
+    Returns:
+        Message with the points before and as read back after the change
+
+    Raises:
+        ValueError: If the part does not take the requested edit or the result would be invalid
+        RuntimeError: If Tekla rejects the change
+    """
+    contour_edit = bool(move_points or insert_points or remove_points)
+    linear_edit = start is not None or end is not None
+    if isinstance(part, TeklaBeam):
+        if contour_edit:
+            raise ValueError("Contour points can only be edited on a plate, slab or panel contour, this is a beam or column")
+        before = _read_points(part)
+        offsets = [(d.dx, d.dy, d.dz) if d is not None else None for d in (start, end)]
+        new_start, new_end = shifted_ends(before[0], before[1], offsets[0], offsets[1])
+        error = part.set_end_points(Point(*new_start), Point(*new_end))
+    elif isinstance(part, TeklaContourPlate):
+        if linear_edit:
+            raise ValueError("`start` and `end` only apply to a beam or column, this is a plate")
+        before = _read_points(part)
+        edited = edited_contour(before, [(m.index, (m.dx, m.dy, m.dz)) for m in move_points], remove_points, [(i.after_index, (i.x, i.y, i.z)) for i in insert_points])
+        error = part.set_contour(edited)
+    else:
+        raise ValueError(f"A {part.element_type} cannot be edited, only beams, columns, panels, slabs and plates can")
+    if error:
+        raise RuntimeError(f"Tekla refused the change: {error}")
+    # Report what Tekla stored, not what was asked for
+    return f"Points before: {format_points(before)}. After: {format_points(_read_points(part))}"
+
+
+@modeling_provider.tool(tags={"modeling"}, annotations={"readOnlyHint": False, "destructiveHint": True})
+@mcp_handler(scope="tool")
+def modify_elements_geometry(
+    start: Annotated[DisplacementInput | None, Field(description="Displacement of the start point of the selected beams and columns")] = None,
+    end: Annotated[DisplacementInput | None, Field(description="Displacement of the end point of the selected beams and columns")] = None,
+    move_points: Annotated[list[ContourPointMove], Field(description="Contour points of the selected plate to displace, each by index")] = [],
+    insert_points: Annotated[list[ContourPointInsert], Field(description="Contour points to add to the selected plate, as absolute points")] = [],
+    remove_points: Annotated[list[int], Field(description="Indices of the contour points to remove from the selected plate")] = [],
+    work_plane: WorkPlane = "global",
+) -> ToolResult:
+    """
+    Changes the geometry of the selected parts in place.
+
+    For beams, columns and panels, `start` and `end` displace the end points. Read `get_elements_coordinates`
+    first to see which end is which. For a plate or slab, `move_points`, `insert_points` and `remove_points`
+    edit the contour, one plate at a time, by the indices `get_elements_coordinates` lists. An edit that makes
+    the plate non-flat, crossing or collapsed is refused.
+
+    `get_elements_coordinates` reads in the work plane set in Tekla, so pass `work_plane` 'current' to use its
+    coordinates. Cuts do not follow a changed end and numbers may become stale.
+
+    ## COORDINATE SYSTEM
+    Displacements and inserted points are in the global plane unless `work_plane` is 'current'. Z+ is up.
+
+    ## EXAMPLES
+    # Extend the end of a vertical column up by 50 mm
+    modify_elements_geometry(end={"dz": 50})
+    # Move corners 2 and 3 of a slab 300 mm in X
+    modify_elements_geometry(move_points=[{"index": 2, "dx": 300}, {"index": 3, "dx": 300}])
+    """
+    contour_edit = bool(move_points or insert_points or remove_points)
+    end_moves = [d for d in (start, end) if d is not None and (d.dx, d.dy, d.dz) != (0.0, 0.0, 0.0)]
+    if not end_moves and not contour_edit:
+        raise ValueError("Give at least one non-zero `start` or `end` displacement, or one of `move_points`, `insert_points` or `remove_points`")
+    if (start is not None or end is not None) and contour_edit:
+        raise ValueError("Edit the ends of beams and columns or the contour of a plate in one call, not both")
+
+    model = TeklaModel()
+    selected_objects = model.get_selected_objects()
+    selected_count = selected_objects.GetSize()
+
+    # A part reached twice must be edited once, the second edit would displace it again
+    parts = list({part.id: part for part in wrap_model_objects(selected_objects)}.values())
+    if not parts:
+        raise ValueError("No beam, column, panel, slab or plate is selected")
+    if contour_edit and len(parts) > 1:
+        raise ValueError(f"A contour edit takes one plate at a time, as the point indices and inserted points differ per plate, but {len(parts)} objects are selected")
+
+    results: list[PlacementResult] = []
+    succeeded = 0
+    plane_scope = WorkPlaneScope(model, work_plane)
+    with plane_scope:
+        for part in parts:
+            try:
+                message = _modify_geometry_of(part, start, end, move_points, insert_points, remove_points)
+            except Exception as e:
+                logger.warning("Geometry edit of %s failed: %s", part.guid, str(e))
+                results.append(PlacementResult(success=False, guid=part.guid, message=str(e)))
+                continue
+            succeeded += 1
+            results.append(PlacementResult(success=True, guid=part.guid, message=message))
+
+    total = len(results)
+    commit_success = model.commit_changes()
+    logger.info("Modified the geometry of %d of %d elements", succeeded, total)
+    # Selected objects of other types, such as components, are not parts and are not listed in the results
+    skipped = selected_count - len(parts)
+    skipped_note = f". {skipped} selected objects of unsupported types were skipped" if skipped else ""
+    stale_note = ". Attached cuts do not follow a changed end, and numbers may be stale, run `number_modified_objects`" if succeeded else ""
+    return ToolResult(
+        structured_content=BatchPlacementResult(
+            success=commit_success and succeeded == total and total > 0,
+            total=total,
+            succeeded=succeeded,
+            failed=total - succeeded,
+            results=results,
+            message=f"Modified {succeeded} of {total} elements{stale_note}{skipped_note}{_commit_failure_note(commit_success, f'modifying {succeeded} elements')}{plane_scope.failure_note}",
+        ).model_dump(mode="json", exclude_none=True)
+    )
 
 
 def _check_grid_axis(axis: str, coordinates: list[float], labels: list[str]) -> None:

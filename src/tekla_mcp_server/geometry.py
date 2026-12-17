@@ -954,3 +954,147 @@ def orientation(a: OrientedBox, b: OrientedBox, tolerance: float, angle_toleranc
         angle = float(np.degrees(np.arccos(min(abs(float(a_axes[index] @ b_axes[index])), 1.0))))
         result[name] = {"angle_deg": round(angle, 1), "label": angle_label(angle, angle_tolerance)}
     return result
+
+
+# Edits of existing elements
+
+Point3D = tuple[float, float, float]
+
+
+def shifted_ends(start: Point3D, end: Point3D, start_offset: Point3D | None, end_offset: Point3D | None, min_length: float = 1.0) -> tuple[Point3D, Point3D]:
+    """
+    Displace the ends of a linear element and check that it keeps a length.
+
+    Args:
+        start: Current start point
+        end: Current end point
+        start_offset: Displacement of the start point, None to keep it
+        end_offset: Displacement of the end point, None to keep it
+        min_length: Shortest length in mm the element may be left with
+
+    Returns:
+        The new start and end point
+
+    Raises:
+        ValueError: If the new length is below `min_length` or the element would turn by 90 degrees or more
+    """
+    new_start = start if start_offset is None else (start[0] + start_offset[0], start[1] + start_offset[1], start[2] + start_offset[2])
+    new_end = end if end_offset is None else (end[0] + end_offset[0], end[1] + end_offset[1], end[2] + end_offset[2])
+    length = math.dist(new_start, new_end)
+    if length < min_length:
+        raise ValueError(f"The element would be left with a length of {length:.1f} mm, at least {min_length:g} mm is required")
+    # A displacement of the wrong sign or size turns the element around, which is a mistake and not an edit
+    if sum((n - o) * (b - a) for n, o, a, b in zip(new_end, new_start, start, end)) <= 0:
+        raise ValueError("The element would turn by 90 degrees or more, check the sign and the size of the displacement")
+    return new_start, new_end
+
+
+def _segments_cross(a: np.ndarray, b: np.ndarray, c: np.ndarray, d: np.ndarray) -> bool:
+    """Tell whether the 2D segments ab and cd cross or touch."""
+
+    def side(p: np.ndarray, q: np.ndarray, r: np.ndarray) -> float:
+        return float((q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0]))
+
+    def within(p: np.ndarray, q: np.ndarray, r: np.ndarray) -> bool:
+        # r is on the line pq, so it only has to lie inside the box of p and q
+        return bool(min(p[0], q[0]) - EPSILON <= r[0] <= max(p[0], q[0]) + EPSILON and min(p[1], q[1]) - EPSILON <= r[1] <= max(p[1], q[1]) + EPSILON)
+
+    d1, d2, d3, d4 = side(c, d, a), side(c, d, b), side(a, b, c), side(a, b, d)
+    if d1 * d2 < 0 and d3 * d4 < 0:
+        return True
+    return any(abs(dist) < EPSILON and within(p, q, r) for dist, p, q, r in ((d1, c, d, a), (d2, c, d, b), (d3, a, b, c), (d4, a, b, d)))
+
+
+def edited_contour(
+    points: Sequence[Point3D],
+    moves: Sequence[tuple[int, Point3D]],
+    removes: Sequence[int],
+    inserts: Sequence[tuple[int, Point3D]],
+    min_edge: float = 1.0,
+    flatness: float = 1.0,
+) -> list[tuple[int | None, Point3D]]:
+    """
+    Apply move, remove and insert edits to a contour by current index.
+
+    All indices refer to the points as they are now.
+
+    Each kept point is displaced by its move, a removed point is dropped and an insert is placed
+    right after the point it names, even when that point is removed. A point the edits leave in
+    place keeps its source index, so the caller can keep what else belongs to it, such as a chamfer.
+
+    Only what the edit changes is checked, so a plate that is already slightly off can still be edited.
+    A changed point must stay within `flatness` of the plane of the current contour, as a plate is flat
+    and Tekla would otherwise tilt it and move the other points too.
+
+    Args:
+        points: Current contour points
+        moves: Pairs of the point index and its displacement
+        removes: Indices of the points to drop
+        inserts: Pairs of the index to insert after and the absolute point
+        min_edge: Shortest edge in mm a changed point may be left with
+        flatness: Largest distance in mm a changed point may lie off the plane of the current contour
+
+    Returns:
+        Pairs of the source index (None for an inserted point) and the new point
+
+    Raises:
+        ValueError: If an index is out of range or repeated, fewer than 3 points remain, or the contour
+            would have a short edge, a point off the plane, a zero area or edges that cross
+    """
+    count = len(points)
+    move_indices = [i for i, _ in moves]
+    named = [*move_indices, *removes, *(after for after, _ in inserts)]
+    bad = sorted({i for i in named if not 0 <= i < count})
+    if bad:
+        raise ValueError(f"Point index {bad} is out of range, the contour has {count} points (0 to {count - 1})")
+    if len(set(removes)) != len(removes):
+        raise ValueError("A point is listed to remove more than once")
+    if len(set(move_indices)) != len(move_indices):
+        raise ValueError("A point is listed to move more than once")
+    if set(move_indices) & set(removes):
+        raise ValueError("A point cannot be moved and removed in the same call")
+
+    shifts = dict(moves)
+    edited: list[tuple[int | None, Point3D]] = []
+    for i, point in enumerate(points):
+        if i not in removes:
+            shift = shifts.get(i, (0.0, 0.0, 0.0))
+            edited.append((i, (point[0] + shift[0], point[1] + shift[1], point[2] + shift[2])))
+        edited.extend((None, new) for after, new in inserts if after == i)
+
+    if len(edited) < 3:
+        raise ValueError(f"The contour would be left with {len(edited)} points, at least 3 are required")
+
+    # A point is changed when it is new or moved by a non-zero displacement
+    changed = [source is None or any(shifts.get(source, (0.0, 0.0, 0.0))) for source, _ in edited]
+    ring = edited + edited[:1]
+    for k in range(len(edited)):
+        if (changed[k] or changed[(k + 1) % len(edited)]) and math.dist(ring[k][1], ring[k + 1][1]) < min_edge:
+            raise ValueError(f"The contour would have an edge shorter than {min_edge:g} mm")
+    # Two changed points that meet without being neighbours also leave a spike of zero width
+    for a, b in itertools.combinations(range(len(edited)), 2):
+        if (changed[a] or changed[b]) and math.dist(edited[a][1], edited[b][1]) < min_edge:
+            raise ValueError(f"Two contour points would end up less than {min_edge:g} mm apart")
+
+    # Plane of the current contour, the normal is the direction of least spread
+    current = np.array(points, dtype=float)
+    origin = current.mean(axis=0)
+    _, _, axes = np.linalg.svd(current - origin)
+    for (source, point), is_changed in zip(edited, changed):
+        off_plane = abs(float((np.array(point) - origin) @ axes[2]))
+        if is_changed and off_plane > flatness:
+            raise ValueError(f"A contour point would lie {off_plane:.1f} mm off the plane of the plate (limit {flatness:g} mm), a plate is flat, so keep the point on that plane")
+
+    # Crossing edges and zero area, judged on the plane of the current contour
+    flat = np.array([[(np.array(p) - origin) @ axes[0], (np.array(p) - origin) @ axes[1]] for _, p in edited])
+    n = len(flat)
+    for a, b in itertools.combinations(range(n), 2):
+        # Neighbouring edges share a point, so only the others can cross
+        if b == a + 1 or (a == 0 and b == n - 1):
+            continue
+        if _segments_cross(flat[a], flat[(a + 1) % n], flat[b], flat[(b + 1) % n]):
+            raise ValueError("The contour would cross itself")
+    area = 0.5 * abs(float(sum(a[0] * b[1] - b[0] * a[1] for a, b in zip(flat, np.roll(flat, -1, axis=0)))))
+    if area < min_edge * min_edge:
+        raise ValueError("The contour would have no area")
+    return edited

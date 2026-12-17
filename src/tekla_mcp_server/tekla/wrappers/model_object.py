@@ -2320,6 +2320,19 @@ class TeklaBeam(TeklaPart):
         offset.Dz = value.dz
         self.modify()
 
+    def set_end_points(self, start: Point, end: Point) -> str | None:
+        """
+        Set both end points and save them, restoring the old ones on failure.
+
+        Args:
+            start: New start point
+            end: New end point
+
+        Returns:
+            None on success, otherwise the reason the write failed
+        """
+        return self._write_and_modify({"StartPoint": start, "EndPoint": end})
+
     def apply_defaults(self, beam_type: BeamType) -> "TeklaBeam":
         """
         Apply default position settings based on beam type.
@@ -2432,6 +2445,46 @@ class TeklaContourPlate(TeklaPart):
             contour_point.Z = pt.Z
             self.model_object.AddContourPoint(contour_point)
         self.modify()
+
+    def set_contour(self, points: list[tuple[int | None, tuple[float, float, float]]]) -> str | None:
+        """
+        Replace the contour and save it, restoring the old one on failure.
+
+        A point that keeps its source index keeps its chamfer. The points are new objects, so the old
+        ones stay intact for the restore.
+
+        Args:
+            points: Pairs of the index of the current point the new point stands for (None for a new point) and its coordinates
+
+        Returns:
+            None on success, otherwise the reason the write failed
+        """
+        contour_points = self.model_object.Contour.ContourPoints
+        previous = list(contour_points)
+        edited = []
+        for source, (x, y, z) in points:
+            contour_point = ContourPoint()
+            contour_point.X, contour_point.Y, contour_point.Z = x, y, z
+            if source is not None and previous[source].Chamfer is not None:
+                contour_point.Chamfer = previous[source].Chamfer
+            edited.append(contour_point)
+        # ContourPoints is read-only in the API, so the list is emptied and filled again
+        try:
+            contour_points.Clear()
+            for contour_point in edited:
+                self.model_object.AddContourPoint(contour_point)
+            if self.modify():
+                return None
+            reason = "Modify() failed"
+        except Exception as e:
+            reason = str(e)
+        try:
+            contour_points.Clear()
+            for contour_point in previous:
+                self.model_object.AddContourPoint(contour_point)
+        except Exception as e:
+            logger.warning("Could not restore the contour of %s after a failed write: %s", self.guid, str(e))
+        return reason
 
     def apply_defaults(self) -> "TeklaContourPlate":
         """

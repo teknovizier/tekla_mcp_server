@@ -311,6 +311,19 @@ def parse_coordinate_string(coord_str: str) -> list[float]:
     return result
 
 
+def format_points(points: list[tuple[float, float, float]]) -> str:
+    """
+    Format 3D points for a message, rounded to 0.01 mm.
+
+    Args:
+        points: Points as (x, y, z)
+
+    Returns:
+        Points as '(x, y, z)' separated by semicolons
+    """
+    return "; ".join(f"({x:.2f}, {y:.2f}, {z:.2f})" for x, y, z in points)
+
+
 def format_coordinate_string(coords: list[float]) -> str:
     """
     Convert absolute coordinates to Tekla's incremental grid format.

@@ -8,13 +8,24 @@ import sys
 
 import pytest
 
-from tekla_mcp_server.providers.modeling_provider import place_beams, place_columns, place_panels, place_slabs, delete_elements, move_elements, copy_elements, place_grid, create_phase
+from tekla_mcp_server.providers.modeling_provider import (
+    place_beams,
+    place_columns,
+    place_panels,
+    place_slabs,
+    delete_elements,
+    move_elements,
+    copy_elements,
+    modify_elements_geometry,
+    place_grid,
+    create_phase,
+)
 from tekla_mcp_server.providers.selection_provider import select_elements_by_guid
-from tekla_mcp_server.models import BeamInput, ColumnInput, FilterCondition, PanelInput, SlabInput, PointInput, PositionInput
+from tekla_mcp_server.models import BeamInput, ColumnInput, ContourPointInsert, ContourPointMove, DisplacementInput, FilterCondition, PanelInput, SlabInput, PointInput, PositionInput
 from tekla_mcp_server.tekla.filter_builder import build_filter_expression
 from tekla_mcp_server.tekla.wrappers.model import TeklaModel
 from tekla_mcp_server.tekla.wrappers.model_object import wrap_model_object, TeklaAssembly
-from tekla_mcp_server.tekla.loader import Beam, BooleanPart, BoltXYList, ContourPlate, Fitting, Point, Polygon, SingleRebar, Vector, Weld
+from tekla_mcp_server.tekla.loader import Beam, BooleanPart, BoltXYList, Chamfer, ContourPlate, Fitting, Point, Polygon, SingleRebar, Vector, Weld
 
 
 _TEST_PHASE_MIN_NUMBER = 9900
@@ -738,6 +749,14 @@ def _local_to_global(plane, local):
     return tuple(origin[i] + local[0] * ax[i] + local[1] * ay[i] + local[2] * az[i] for i in range(3))
 
 
+def _global_to_local(plane, point):
+    """Convert a global point to the local coordinates of a _PLANES entry."""
+    origin, ax, ay = plane
+    az = _cross(ax, ay)
+    d = tuple(point[i] - origin[i] for i in range(3))
+    return tuple(sum(d[i] * axis[i] for i in range(3)) for axis in (ax, ay, az))
+
+
 def _expected_shift(plane, work_plane, displacement):
     """Return the global displacement that a tool call with the given work_plane must produce."""
     if work_plane == "global":
@@ -1041,3 +1060,314 @@ def test_unknown_work_plane_is_rejected(tool, set_plane):
     assert result.structured_content["status"] == "error"
     assert "work_plane" in result.structured_content["message"]
     assert _snapshots_by_name(handler, "MCP_TEST_BEAM") == [before]
+
+
+# Geometry edits of existing parts ---
+# Displacements of the start and the end point, in the work plane of the call
+_START_SHIFT = (-100.0, 50.0, 25.0)
+_END_SHIFT = (200.0, 0.0, 0.0)
+
+
+def _modify(**kwargs):
+    """Call the tool the way MCP does, with the dict arguments validated into their models."""
+    for key in ("start", "end"):
+        if kwargs.get(key) is not None:
+            kwargs[key] = DisplacementInput(**kwargs[key])
+    if "move_points" in kwargs:
+        kwargs["move_points"] = [ContourPointMove(**m) for m in kwargs["move_points"]]
+    if "insert_points" in kwargs:
+        kwargs["insert_points"] = [ContourPointInsert(**m) for m in kwargs["insert_points"]]
+    return modify_elements_geometry(**kwargs)
+
+
+@pytest.mark.parametrize("work_plane", _WORK_PLANES)
+@pytest.mark.parametrize("plane_name", list(_PLANES))
+@pytest.mark.parametrize("kind", ["beam", "column", "panel"])
+def test_modify_ends_in_each_plane(kind, plane_name, work_plane, set_plane):
+    """Each end is displaced by its own vector, read in the work plane the mode names, and the part keeps its GUID."""
+    plane = _PLANES[plane_name]
+    handler = set_plane(plane)
+    obj = _place_in_global(handler, kind, _PLACE_POINTS[kind])
+    guid = obj.Identifier.GUID.ToString()
+    TeklaModel.select_objects([obj])
+
+    start = {"dx": _START_SHIFT[0], "dy": _START_SHIFT[1], "dz": _START_SHIFT[2]}
+    end = {"dx": _END_SHIFT[0], "dy": _END_SHIFT[1], "dz": _END_SHIFT[2]}
+    result = _modify(start=start, end=end, work_plane=work_plane).structured_content
+
+    assert result["success"] is True
+    assert result["results"][0]["guid"] == guid
+    assert "Points before" in result["results"][0]["message"]
+    assert _plane_origin(handler) == pytest.approx(plane[0], abs=0.5)
+    first, last = _PLACE_POINTS[kind]
+    want = [_shifted([first], _expected_shift(plane, work_plane, _START_SHIFT))[0], _shifted([last], _expected_shift(plane, work_plane, _END_SHIFT))[0]]
+    _assert_points(_snapshot(handler, obj), want)
+
+
+@pytest.mark.parametrize("which", ["start", "end"])
+def test_modify_one_end_leaves_the_other(which):
+    """Extending one end by a plain number moves only that end, along the member."""
+    handler = TeklaModel().model.GetWorkPlaneHandler()
+    obj = _place_in_global(handler, "beam", [(0.0, 0.0, 0.0), (2000.0, 0.0, 0.0)])
+    TeklaModel.select_objects([obj])
+
+    # Lengthening the start means moving it the other way along the member
+    shift = {"dx": 50.0} if which == "end" else {"dx": -50.0}
+    assert _modify(**{which: shift}).structured_content["success"] is True
+
+    want = [(0.0, 0.0, 0.0), (2050.0, 0.0, 0.0)] if which == "end" else [(-50.0, 0.0, 0.0), (2000.0, 0.0, 0.0)]
+    _assert_points(_snapshot(handler, obj), want)
+
+
+def test_shorten_a_column_from_the_top():
+    """A negative displacement of the top end of a column shortens it."""
+    handler = TeklaModel().model.GetWorkPlaneHandler()
+    obj = _place_in_global(handler, "column", [(100.0, 200.0, 0.0), (100.0, 200.0, 3000.0)])
+    TeklaModel.select_objects([obj])
+
+    assert _modify(end={"dz": -500.0}).structured_content["success"] is True
+
+    _assert_points(_snapshot(handler, obj), [(100.0, 200.0, 0.0), (100.0, 200.0, 2500.0)])
+
+
+def test_modified_beam_keeps_its_rebar():
+    """A rebar of an extended beam stays attached to it, and its GUID does not change."""
+    handler = TeklaModel().model.GetWorkPlaneHandler()
+    host = _place_in_global(handler, "beam", [(0.0, 0.0, 0.0), (2000.0, 0.0, 0.0)])
+    rebar, _ = _add_rebar_and_cut(host)
+    rebar_guid = rebar.Identifier.GUID.ToString()
+    TeklaModel.select_objects([host])
+
+    assert _modify(end={"dx": 500.0}).structured_content["success"] is True
+
+    rebar.Select()
+    assert rebar.Identifier.GUID.ToString() == rebar_guid
+    assert rebar.Father.Identifier.GUID.ToString() == host.Identifier.GUID.ToString()
+    _assert_points(_snapshot(handler, host), [(0.0, 0.0, 0.0), (2500.0, 0.0, 0.0)])
+
+
+@pytest.mark.parametrize("work_plane", _WORK_PLANES)
+@pytest.mark.parametrize("plane_name", ["translated", "rotated_45", "vertical"])
+def test_move_contour_points_in_each_plane(plane_name, work_plane, set_plane):
+    """Moving two neighbouring corners by the same displacement extends the slab edge between them."""
+    plane = _PLANES[plane_name]
+    handler = set_plane(plane)
+    obj = _place_in_global(handler, "slab", _PLACE_POINTS["slab"])
+    guid = obj.Identifier.GUID.ToString()
+    TeklaModel.select_objects([obj])
+
+    moves = [{"index": 1, "dx": 500.0}, {"index": 2, "dx": 500.0}]
+    result = _modify(move_points=moves, work_plane=work_plane).structured_content
+
+    assert result["success"] is True
+    assert result["results"][0]["guid"] == guid
+    shift = _expected_shift(plane, work_plane, (500.0, 0.0, 0.0))
+    want = _PLACE_POINTS["slab"]
+    want = [want[0], *_shifted(want[1:3], shift), want[3]]
+    _assert_points(_snapshot(handler, obj), want)
+    assert _plane_origin(handler) == pytest.approx(plane[0], abs=0.5)
+
+
+@pytest.mark.parametrize("work_plane", _WORK_PLANES)
+def test_insert_and_remove_contour_points(work_plane, set_plane):
+    """A point inserted in the work plane notches an edge, and a removed point leaves the others in order."""
+    plane = _PLANES["rotated_45"]
+    handler = set_plane(plane)
+    obj = _place_in_global(handler, "slab", _PLACE_POINTS["slab"])
+    TeklaModel.select_objects([obj])
+    slab = _PLACE_POINTS["slab"]
+
+    # A point on the slab plane, given in the coordinates of the work plane
+    notch_global = (1100.0, 500.0, 300.0)
+    x, y, z = notch_global if work_plane == "global" else _global_to_local(plane, notch_global)
+    assert _modify(insert_points=[{"after_index": 0, "x": x, "y": y, "z": z}], work_plane=work_plane).structured_content["success"] is True
+    _assert_points(_snapshot(handler, obj), [slab[0], notch_global, *slab[1:]])
+
+    TeklaModel.select_objects([obj])
+    assert _modify(remove_points=[1], work_plane=work_plane).structured_content["success"] is True
+    _assert_points(_snapshot(handler, obj), slab)
+
+
+def test_move_contour_point_keeps_the_chamfer_of_the_others():
+    """A chamfer on a corner that is not edited survives the edit."""
+    handler = TeklaModel().model.GetWorkPlaneHandler()
+    obj = _place_in_global(handler, "slab", _PLACE_POINTS["slab"])
+    obj.Contour.ContourPoints[2].Chamfer = Chamfer(50.0, 50.0, Chamfer.ChamferTypeEnum.CHAMFER_LINE)
+    assert obj.Modify()
+    TeklaModel().commit_changes()
+    TeklaModel.select_objects([obj])
+
+    assert _modify(move_points=[{"index": 0, "dy": -100.0}]).structured_content["success"] is True
+
+    obj.Select()
+    chamfer = obj.Contour.ContourPoints[2].Chamfer
+    assert (chamfer.X, chamfer.Y, chamfer.Type) == (50.0, 50.0, Chamfer.ChamferTypeEnum.CHAMFER_LINE)
+
+
+def test_contour_chamfers_follow_their_points():
+    """A moved corner keeps its chamfer, a removed corner takes it along, and an inserted point has none."""
+    handler = TeklaModel().model.GetWorkPlaneHandler()
+    obj = _place_in_global(handler, "slab", _PLACE_POINTS["slab"])
+    types = [Chamfer.ChamferTypeEnum.CHAMFER_LINE, Chamfer.ChamferTypeEnum.CHAMFER_ROUNDING, Chamfer.ChamferTypeEnum.CHAMFER_ARC, Chamfer.ChamferTypeEnum.CHAMFER_LINE]
+    for i, (point, kind) in enumerate(zip(obj.Contour.ContourPoints, types)):
+        point.Chamfer = Chamfer(50.0 + 10 * i, 60.0 + 10 * i, kind)
+    assert obj.Modify()
+    TeklaModel().commit_changes()
+    TeklaModel.select_objects([obj])
+
+    # Corner 1 moves, corner 3 goes, a new point comes in after corner 0
+    edit = {"move_points": [{"index": 1, "dx": 500.0}], "remove_points": [3], "insert_points": [{"after_index": 0, "x": 1100.0, "y": 500.0, "z": 300.0}]}
+    assert _modify(**edit).structured_content["success"] is True
+
+    obj.Select()
+    got = [(c.Type, c.X, c.Y) for c in (p.Chamfer for p in obj.Contour.ContourPoints)]
+    assert got == [(types[0], 50.0, 60.0), (Chamfer.ChamferTypeEnum.CHAMFER_NONE, 0.0, 0.0), (types[1], 60.0, 70.0), (types[2], 70.0, 80.0)]
+
+
+def test_modify_geometry_needs_an_edit():
+    """A call that names no edit is rejected before touching the model."""
+    assert _modify().structured_content["status"] == "error"
+
+
+@pytest.mark.parametrize("edit", [{"end": {"dx": 0.0}}, {"start": {}, "end": {}}, {"move_points": [], "insert_points": [], "remove_points": []}])
+def test_modify_geometry_rejects_an_empty_or_zero_edit(edit):
+    """A zero displacement or empty lists are no edit, and the part is not touched."""
+    handler = TeklaModel().model.GetWorkPlaneHandler()
+    obj = _place_in_global(handler, "beam", [(0.0, 0.0, 0.0), (2000.0, 0.0, 0.0)])
+    TeklaModel.select_objects([obj])
+
+    assert _modify(**edit).structured_content["status"] == "error"
+    _assert_points(_snapshot(handler, obj), [(0.0, 0.0, 0.0), (2000.0, 0.0, 0.0)])
+
+
+def test_modify_geometry_rejects_ends_and_contour_in_one_call():
+    """A call that mixes an end displacement with a contour edit is refused up front, nothing is edited."""
+    handler = TeklaModel().model.GetWorkPlaneHandler()
+    beam = _place_in_global(handler, "beam", [(0.0, 0.0, 0.0), (2000.0, 0.0, 0.0)])
+    slab = _place_in_global(handler, "slab", _PLACE_POINTS["slab"])
+    TeklaModel.select_objects([beam, slab])
+
+    result = _modify(end={"dx": 100.0}, move_points=[{"index": 1, "dx": 100.0}]).structured_content
+
+    assert result["status"] == "error"
+    _assert_points(_snapshot(handler, beam), [(0.0, 0.0, 0.0), (2000.0, 0.0, 0.0)])
+    _assert_points(_snapshot(handler, slab), _PLACE_POINTS["slab"])
+
+
+def test_modify_contour_refuses_several_selected_plates():
+    """The indices and inserted points differ per plate, so a contour edit takes one plate at a time."""
+    handler = TeklaModel().model.GetWorkPlaneHandler()
+    first = _place_in_global(handler, "slab", _PLACE_POINTS["slab"])
+    second_points = [(x + 5000.0, y, z) for x, y, z in _PLACE_POINTS["slab"]]
+    second = _place_in_global(handler, "slab", second_points)
+    TeklaModel.select_objects([first, second])
+
+    result = _modify(insert_points=[{"after_index": 0, "x": 1100.0, "y": 500.0, "z": 300.0}]).structured_content
+
+    assert result["status"] == "error"
+    assert "one plate at a time" in result["message"]
+    _assert_points(_snapshot(handler, first), _PLACE_POINTS["slab"])
+    _assert_points(_snapshot(handler, second), second_points)
+
+
+def test_modify_geometry_names_an_object_type_it_cannot_edit():
+    """A selected weld fails with its type named, and the beams it joins stay as they were."""
+    handler = TeklaModel().model.GetWorkPlaneHandler()
+    main = _place_in_global(handler, "beam", [(0.0, 0.0, 0.0), (2000.0, 0.0, 0.0)])
+    secondary = _place_in_global(handler, "beam", [(0.0, 300.0, 0.0), (2000.0, 300.0, 0.0)])
+    weld = Weld()
+    weld.MainObject, weld.SecondaryObject, weld.ShopWeld = main, secondary, True
+    assert weld.Insert()
+    TeklaModel().commit_changes()
+    TeklaModel.select_objects([weld])
+
+    result = _modify(end={"dx": 100.0}).structured_content
+
+    assert (result["succeeded"], result["failed"]) == (0, 1)
+    assert "Weld cannot be edited" in result["results"][0]["message"]
+    _assert_points(_snapshot(handler, main), [(0.0, 0.0, 0.0), (2000.0, 0.0, 0.0)])
+
+
+def test_modify_geometry_reports_what_tekla_stored():
+    """The points after the change are read back from the model, not echoed from the request."""
+    handler = TeklaModel().model.GetWorkPlaneHandler()
+    obj = _place_in_global(handler, "beam", [(0.0, 0.0, 0.0), (2000.0, 0.0, 0.0)])
+    TeklaModel.select_objects([obj])
+
+    message = _modify(end={"dx": 50.0}).structured_content["results"][0]["message"]
+
+    assert "Points before: (0.00, 0.00, 0.00); (2000.00, 0.00, 0.00). After: (0.00, 0.00, 0.00); (2050.00, 0.00, 0.00)" in message
+
+
+def test_modify_geometry_with_nothing_selected():
+    """Without a selection the call reports an error."""
+    TeklaModel.select_objects([])
+    assert _modify(end={"dx": 10.0}).structured_content["status"] == "error"
+
+
+@pytest.mark.parametrize("end", [{"dx": -2000.0}, {"dx": -2500.0}], ids=["zero_length", "reversed"])
+def test_modify_ends_rejects_a_degenerate_result(end):
+    """An end moved onto or past the other one is refused and the beam stays as it was."""
+    handler = TeklaModel().model.GetWorkPlaneHandler()
+    obj = _place_in_global(handler, "beam", [(0.0, 0.0, 0.0), (2000.0, 0.0, 0.0)])
+    TeklaModel.select_objects([obj])
+
+    result = _modify(end=end).structured_content
+
+    assert (result["succeeded"], result["failed"], result["success"]) == (0, 1, False)
+    _assert_points(_snapshot(handler, obj), [(0.0, 0.0, 0.0), (2000.0, 0.0, 0.0)])
+
+
+def test_modify_contour_rejects_a_bad_edit():
+    """Removing points down to two, a missing index or a point off the plate plane is refused and the slab stays as it was."""
+    handler = TeklaModel().model.GetWorkPlaneHandler()
+    obj = _place_in_global(handler, "slab", _PLACE_POINTS["slab"])
+    TeklaModel.select_objects([obj])
+
+    off_plane = {"insert_points": [{"after_index": 0, "x": 1000.0, "y": 300.0, "z": 800.0}]}
+    crossing = {"insert_points": [{"after_index": 0, "x": 3000.0, "y": 1000.0, "z": 300.0}]}
+    bow_tie = {"move_points": [{"index": 1, "dy": 2000.0}, {"index": 2, "dy": -2000.0}]}
+    twice = {"move_points": [{"index": 1, "dx": 10.0}, {"index": 1, "dx": 20.0}]}
+    for edit in ({"remove_points": [0, 1]}, {"move_points": [{"index": 9, "dx": 1.0}]}, {"move_points": [{"index": 2, "dz": 300.0}]}, off_plane, crossing, bow_tie, twice):
+        result = _modify(**edit).structured_content
+        assert (result["succeeded"], result["failed"]) == (0, 1)
+
+    _assert_points(_snapshot(handler, obj), _PLACE_POINTS["slab"])
+
+
+def test_modify_geometry_reports_each_part_on_its_own():
+    """A slab selected with a beam fails on `end` while the beam is still edited."""
+    handler = TeklaModel().model.GetWorkPlaneHandler()
+    beam = _place_in_global(handler, "beam", [(0.0, 0.0, 0.0), (2000.0, 0.0, 0.0)])
+    slab = _place_in_global(handler, "slab", _PLACE_POINTS["slab"])
+    TeklaModel.select_objects([beam, slab])
+
+    result = _modify(end={"dx": 100.0}).structured_content
+
+    assert (result["total"], result["succeeded"], result["failed"], result["success"]) == (2, 1, 1, False)
+    _assert_points(_snapshot(handler, beam), [(0.0, 0.0, 0.0), (2100.0, 0.0, 0.0)])
+    _assert_points(_snapshot(handler, slab), _PLACE_POINTS["slab"])
+
+
+def test_modify_geometry_refuses_an_assembly():
+    """An assembly is not edited, the part has to be selected."""
+    handler = TeklaModel().model.GetWorkPlaneHandler()
+    beam = _place_in_global(handler, "beam", [(0.0, 0.0, 0.0), (2000.0, 0.0, 0.0)])
+    TeklaModel.select_objects([beam.GetAssembly()])
+
+    result = _modify(end={"dx": 100.0}).structured_content
+
+    assert (result["succeeded"], result["failed"]) == (0, 1)
+    _assert_points(_snapshot(handler, beam), [(0.0, 0.0, 0.0), (2000.0, 0.0, 0.0)])
+
+
+def test_modify_geometry_rejects_an_invalid_work_plane():
+    """An unknown work plane is refused before any part is edited."""
+    handler = TeklaModel().model.GetWorkPlaneHandler()
+    obj = _place_in_global(handler, "beam", [(0.0, 0.0, 0.0), (2000.0, 0.0, 0.0)])
+    TeklaModel.select_objects([obj])
+
+    result = _modify(end={"dx": 100.0}, work_plane="local")
+
+    assert result.structured_content["status"] == "error"
+    _assert_points(_snapshot(handler, obj), [(0.0, 0.0, 0.0), (2000.0, 0.0, 0.0)])

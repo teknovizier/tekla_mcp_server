@@ -15,6 +15,7 @@ from tekla_mcp_server.utils import (
     normalize_attribute_name,
     normalize_guid,
     format_coordinate_string,
+    format_points,
     parse_coordinate_string,
     parse_label_string,
     resolve_model_relative_dir,
@@ -270,3 +271,11 @@ class TestFlagEmptyScope:
 
     def test_empty_tuple_counts_as_empty(self):
         assert flag_empty_scope({"status": "success"}, (), "No marks given")["status"] == "warning"
+
+
+def test_format_points_rounds_and_separates():
+    assert format_points([(99.99999999999999, 200.0, 300.004), (0.0, -1.256, 5.0)]) == "(100.00, 200.00, 300.00); (0.00, -1.26, 5.00)"
+
+
+def test_format_points_empty():
+    assert format_points([]) == ""
