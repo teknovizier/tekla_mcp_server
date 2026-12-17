@@ -175,6 +175,8 @@ def extract_annotation_content(obj: Any, category: str, model: "TeklaModel | Non
                         lengths.append(length)
                 info["values"] = lengths
                 info["value"] = round(sum(lengths), 1) if lengths else None
+                # Displayed text of each segment, e.g. '7*400=2800' for a repeated chain
+                info["texts"] = [render_content_elements(c.Value) for c in _iter_children(obj)]
             elif isinstance(obj, StraightDimension):
                 info["value"] = _straight_dimension_length(obj)
             elif isinstance(obj, (CurvedDimensionSetOrthogonal, CurvedDimensionSetRadial)):
@@ -194,6 +196,23 @@ def extract_annotation_content(obj: Any, category: str, model: "TeklaModel | Non
     except Exception as e:
         logger.debug("extract_annotation_content failed for %s: %s", type(obj).__name__, e)
     return info
+
+
+def _iter_children(dim_set: Any) -> list[Any]:
+    """
+    Child dimensions of a dimension set as a list.
+
+    Args:
+        dim_set: A `StraightDimensionSet`.
+
+    Returns:
+        The child `StraightDimension` objects.
+    """
+    children = []
+    enum = dim_set.GetObjects()
+    while enum.MoveNext():
+        children.append(enum.Current)
+    return children
 
 
 def _curved_dimension_lengths(dim: Any, points: list[tuple[float, float]]) -> list[float]:
