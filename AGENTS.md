@@ -16,6 +16,8 @@ This file defines basic rules for AI agents and human contributors working on th
 - Never remove existing comments, keep them as they are unless explicitly instructed otherwise
 - Backwards compatibility is not required, changes can introduce breaking behavior for older versions
 - Shell commands run in Git Bash on Windows - never redirect or pipe output to `/dev/null` or `nul`
+- **Live test Tekla-facing changes** (`tekla/`, wrappers, tools that touch the model or drawings): call the real tool on a scratch model, also with an empty list and with no selection, and confirm the result by reading the model back, not from `status: success` alone. Use `MCP_TEST_` names and delete them afterwards. Skip for pure-logic, docs and refactor changes. If Tekla is unavailable, report "not live-tested" and never claim it works
+- **Adversarial review of non-trivial tool or wrapper changes**: a fresh agent or the `code-review` skill gets the diff, not your reasoning, and tries to break it against the [Critical Traps](#critical-traps), especially `readOnlyHint` and omitted vs empty lists. Fix or explicitly dismiss every finding. Skip for small edits
 
 ## Critical Traps
 
