@@ -28,7 +28,7 @@ When set to `true`, exposes **only** tools annotated with `readOnlyHint=true` (a
 | `properties` | Read and write element properties and UDAs |
 | `operations` | Cuts, clash checks, orphan and invalid-object checks, attaching, macros, reports, and other model operations |
 | `components` | Place and manage Tekla components |
-| `drawings` | Open, edit, print, export, and check existing drawings |
+| `drawings` | Create drawings, and open, edit, print, export and check existing ones |
 | `filters` | Save selection and view filters into the model's attributes folder (`create_filter`, also tagged `selection`) |
 | `modeling` | Create and modify model objects |
 
@@ -105,6 +105,7 @@ Tolerances are grouped by domain: `model` for model operations and `drawings` fo
 | Property | Default | Description |
 |----------|---------|-------------|
 | `drawings.timeout` | `120` | Max seconds `export_drawings`, `print_drawings` and `check_drawing_collisions` wait for exported files to appear in the output folder before raising an error. |
+| `drawings.max_new_drawings` | `500` | Max drawings one `create_drawings` call may create. A bigger batch is refused before anything is created, and the check stops as soon as the limit is passed, to keep one call within the client's timeout. |
 | `drawings.output_dir` | `".\PlotFiles"` | Output directory shared by `export_drawings` and `print_drawings`. Relative paths are resolved against the model folder. |
 | `drawings.export.default_export_settings` | `""` (empty) | Customer `.dwgsetting` export setting name used by `export_drawings` by default. When non-empty, exports run in named mode using this setting as-is (format/version args are ignored). When empty, on-the-go mode patches the base setting with the chosen format and version. |
 | `drawings.print.default_print_settings` | `""` (empty) | Customer `.PdfPrintOptions.xml` print setting name used by `print_drawings` by default. When non-empty, prints run in named mode using this setting as-is (size auto-detection is skipped). When empty, on-the-go mode patches the base setting with the auto-detected paper size and multi-sheet tiling. |

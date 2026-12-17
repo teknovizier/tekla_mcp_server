@@ -23,6 +23,7 @@ from tekla_mcp_server.config import (
     get_default_print_settings,
     get_export_timeout,
     get_export_output_dir,
+    get_max_new_drawings,
     get_mcp_data_dir,
     get_tolerance,
 )
@@ -36,7 +37,7 @@ from tekla_mcp_server.models import (
     StringFilterOption,
     ViewAttributes,
 )
-from tekla_mcp_server.utils import flag_empty_scope, mcp_handler, resolve_model_relative_dir
+from tekla_mcp_server.utils import flag_empty_scope, mcp_handler, normalize_guid, resolve_model_relative_dir
 from tekla_mcp_server.drawing_export import (
     DWGSETTING_EXTENSION,
     PDF_PRINT_OPTIONS_EXTENSION,
@@ -46,7 +47,16 @@ from tekla_mcp_server.drawing_export import (
     pdf_print_options_outputs_single_file,
 )
 from tekla_mcp_server.tekla.filter_builder import to_filter_option
-from tekla_mcp_server.tekla.utils import WorkPlaneScope, ensure_macro_installed, ensure_export_settings_installed, get_available_attribute_files, get_oriented_box, get_solid_vertices, wait_for_macro
+from tekla_mcp_server.tekla.utils import (
+    WorkPlaneScope,
+    ensure_macro_installed,
+    ensure_export_settings_installed,
+    get_available_attribute_files,
+    get_oriented_box,
+    get_solid_vertices,
+    require_attribute_file,
+    wait_for_macro,
+)
 from tekla_mcp_server.providers.operations_provider import run_macro
 from tekla_mcp_server.tekla.drawing_utils import (
     matches_string_filter,
@@ -93,17 +103,22 @@ from tekla_mcp_server.tekla.wrappers.model import TeklaModel
 from tekla_mcp_server.tekla.wrappers.model_object import wrap_model_object, TeklaAssembly, TeklaBeam, TeklaBoltGroup, TeklaPart
 from tekla_mcp_server.tekla.wrappers.view import TeklaDrawingView
 from tekla_mcp_server.tekla.loader import (
+    Assembly,
+    AssemblyDrawing,
     BaseRebarGroup,
     BoltGroup,
+    CastUnitDrawing,
     Cloud,
     DrawingColors,
     DrawingConnection,
     DrawingModelObject,
     ModelObject,
+    Operation,
     Part,
     Point,
     RebarMesh,
     RebarStrand,
+    SinglePartDrawing,
     SingleRebar,
     StraightDimension,
     StraightDimensionSet,
@@ -670,6 +685,156 @@ def update_drawings(
         "errors": errors,
     }
     return ToolResult(structured_content=flag_empty_scope(result, marks, "No drawing marks given, nothing updated"))
+
+
+# Drawing class, settings file extension and the property that names the drawing model object, per drawing type
+_DRAWING_TYPES: dict[str, tuple[type, str, str]] = {
+    "assembly": (AssemblyDrawing, ".ad", "AssemblyIdentifier"),
+    "single_part": (SinglePartDrawing, ".wd", "PartIdentifier"),
+    "cast_unit": (CastUnitDrawing, ".cud", "CastUnitIdentifier"),
+}
+
+# Concrete assemblies get a cast-unit drawing, steel and timber ones an assembly drawing
+_CAST_UNIT_ASSEMBLY_TYPES = (Assembly.AssemblyTypeEnum.PRECAST_ASSEMBLY, Assembly.AssemblyTypeEnum.IN_SITU_ASSEMBLY)
+_STEEL_ASSEMBLY_TYPES = (Assembly.AssemblyTypeEnum.STEEL_ASSEMBLY, Assembly.AssemblyTypeEnum.TIMBER_ASSEMBLY)
+
+
+@drawings_provider.tool(tags={"drawings"}, annotations={"readOnlyHint": False, "destructiveHint": False})
+@mcp_handler(scope="tool")
+def create_drawings(
+    guids: Annotated[list[str] | None, Field(description="GUIDs of parts or assemblies. Omit for the current selection, empty for none")] = None,
+    assembly_settings: Annotated[str, Field(description="Saved assembly drawing properties ('.ad') for steel and timber assemblies")] = "standard",
+    cast_unit_settings: Annotated[str, Field(description="Saved cast unit drawing properties ('.cud') for concrete elements")] = "standard",
+    single_part_settings: Annotated[str, Field(description="Saved single-part drawing properties ('.wd') for steel and timber parts")] = "standard",
+) -> ToolResult:
+    """
+    Create drawings for parts or assemblies.
+
+    The drawing type follows each object: a steel or timber part gets a single-part drawing,
+    a concrete element or any non-steel part of it a cast-unit drawing, a steel or timber
+    assembly an assembly drawing. Rebar and unknown assemblies are skipped.
+
+    Objects with the same position share one drawing, positions that already have one are
+    skipped. Numbering must be up to date and no drawing may be open. A call over the
+    configured limit creates nothing. Results use the GUIDs given.
+
+    Settings apply per drawing type. For different settings, e.g. walls and hollow core
+    slabs, call once per group with its `guids`.
+    """
+    handler = TeklaDrawingHandler()
+    if handler.get_active_drawing() is not None:
+        raise RuntimeError("A drawing is open. Close it with `close_drawing` before creating drawings.")
+
+    model = TeklaModel()
+    skipped: list[dict[str, Any]] = []
+    if guids is not None:
+        found, _, missing = model.resolve_guids(guids)
+        skipped += [{"guid": guid, "reason": "not_found"} for guid in missing]
+        raw_objects = list(found)
+    else:
+        raw_objects = list(model.get_selected_objects())
+
+    # Pick the drawing type and the object it is made for, once per type and object, with the GUID the caller gave
+    targets: dict[tuple[str, int], tuple[TeklaPart | TeklaAssembly, str]] = {}
+    for raw in raw_objects:
+        wrapped = wrap_model_object(raw)
+        entry = {"guid": normalize_guid(raw.Identifier.GUID.ToString()), "type": type(raw).__name__}
+        part = wrapped if isinstance(wrapped, TeklaPart) else None
+        if isinstance(wrapped, TeklaAssembly):
+            assembly: TeklaAssembly | None = wrapped
+        elif part is not None:
+            assembly = part.get_top_level_assembly()
+        else:
+            skipped.append({**entry, "reason": "not_a_part_or_assembly"})
+            continue
+        in_cast_unit = assembly is not None and assembly.model_object.GetAssemblyType() in _CAST_UNIT_ASSEMBLY_TYPES
+        target: TeklaPart | TeklaAssembly | None
+        if part is not None and (not in_cast_unit or part.get_report_property("MATERIAL_TYPE") == "STEEL"):
+            drawing_type, target = "single_part", part
+        elif in_cast_unit:
+            drawing_type, target = "cast_unit", assembly
+        elif assembly is not None and assembly.model_object.GetAssemblyType() in _STEEL_ASSEMBLY_TYPES:
+            drawing_type, target = "assembly", assembly
+        else:
+            assembly_type = assembly.model_object.GetAssemblyType() if assembly is not None else None
+            skipped.append({**entry, "reason": "unsupported_assembly_type", "assembly_type": str(assembly_type)})
+            continue
+        if target is None:
+            continue
+        key = (drawing_type, target.id)
+        if key in targets:
+            # E.g. two parts of one cast unit, the drawing is reported once under the first
+            skipped.append({**entry, "reason": "same_position_as", "other_guid": targets[key][1]})
+        else:
+            targets[key] = (target, entry["guid"])
+
+    # Objects that already have a drawing, by drawing type and object ID
+    existing: dict[tuple[str, int], str] = {}
+    if targets:
+        for drawing in handler.get_all_drawings():
+            for drawing_type, (drawing_class, _, identifier_property) in _DRAWING_TYPES.items():
+                if isinstance(drawing.drawing, drawing_class):
+                    existing[(drawing_type, getattr(drawing.drawing, identifier_property).ID)] = drawing.mark
+
+    # Decide what to create before creating anything, so the checks below see the whole batch
+    to_create: list[tuple[str, TeklaPart | TeklaAssembly, dict[str, Any]]] = []
+    # Positions handled in this call, as the IDs of all objects with that position
+    covered: dict[tuple[str, int], str] = {}
+    max_new_drawings = get_max_new_drawings()
+    for (drawing_type, target_id), (target, guid) in targets.items():
+        entry = {"guid": guid, "position": target.position, "drawing_type": drawing_type}
+        if not Operation.IsNumberingUpToDate(target.model_object):
+            skipped.append({**entry, "reason": "numbering_not_up_to_date"})
+            continue
+        if (drawing_type, target_id) in covered:
+            skipped.append({**entry, "reason": "same_position_as", "other_guid": covered[(drawing_type, target_id)]})
+            continue
+        # The similar objects do not include the object itself
+        same_position = {target_id} | {obj.Identifier.ID for obj in Operation.GetSimilarNumberedObjects(target.model_object)}
+        covered.update(dict.fromkeys(((drawing_type, obj_id) for obj_id in same_position), entry["guid"]))
+        existing_mark = next((existing[(drawing_type, obj_id)] for obj_id in same_position if (drawing_type, obj_id) in existing), None)
+        if existing_mark is not None:
+            skipped.append({**entry, "reason": "has_drawing", "drawing_mark": existing_mark})
+            continue
+        to_create.append((drawing_type, target, entry))
+        # Stop checking once over the limit, the rest of a huge selection would only cost time
+        if len(to_create) > max_new_drawings:
+            raise ValueError(
+                f"More than {max_new_drawings} drawings would be created for these {len(raw_objects)} objects, at most {max_new_drawings} per call. "
+                "Nothing was created. Pass a part of the objects with `guids`, their GUIDs come from `get_elements_properties`."
+            )
+
+    settings = {"assembly": assembly_settings, "cast_unit": cast_unit_settings, "single_part": single_part_settings}
+    for drawing_type in sorted({item[0] for item in to_create}):
+        require_attribute_file(settings[drawing_type], _DRAWING_TYPES[drawing_type][1], f"`{drawing_type}_settings`")
+
+    created: list[dict[str, Any]] = []
+    failed: list[dict[str, Any]] = []
+    for drawing_type, target, entry in to_create:
+        try:
+            drawing = _DRAWING_TYPES[drawing_type][0](target.model_object.Identifier, settings[drawing_type])
+            if drawing.Insert():
+                created.append({**entry, "drawing_mark": drawing.Mark or None})
+            else:
+                failed.append({**entry, "reason": "Tekla refused the drawing without a reason (Insert returned False)"})
+        except Exception as e:
+            logger.exception("Failed to create %s drawing for %s", drawing_type, entry["guid"])
+            # The first line is Tekla's message, the rest is the .NET stack trace
+            failed.append({**entry, "reason": next(iter(str(e).splitlines()), "") or type(e).__name__})
+
+    if created and (failed or skipped):
+        status = "partial"
+    elif created:
+        status = "success"
+    elif failed:
+        status = "error"
+    else:
+        status = "warning"
+    message = f"Created {len(created)} drawing(s), skipped {len(skipped)}, failed {len(failed)}"
+
+    logger.info("create_drawings: %s", message)
+    result: dict[str, Any] = {"status": status, "message": message, "created": created, "skipped": skipped, "failed": failed}
+    return ToolResult(structured_content=flag_empty_scope(result, guids, "No GUIDs given, nothing created"))
 
 
 def _wait_for_new_files(directory: Path, pattern: str, before: set[Path], expected_count: int, timeout: float, *, wait_message: str | None = None) -> list[Path]:

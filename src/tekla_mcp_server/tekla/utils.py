@@ -1112,6 +1112,29 @@ def _attribute_files(file_extension: str, model_path: str) -> tuple[str, ...]:
     return tuple(sorted(names))
 
 
+def require_attribute_file(name: str, file_extension: str, label: str) -> None:
+    """
+    Check that a saved Tekla attribute file with this name exists.
+
+    'standard' always counts as available, Tekla falls back to its system copy.
+
+    Args:
+        name: Attribute file name without extension
+        file_extension: File extension including the dot, e.g. '.SObjGrp'
+        label: What the file is, used in the error message, e.g. 'Filter'
+
+    Raises:
+        ValueError: If no such file is available.
+    """
+    available = get_available_attribute_files(file_extension) + ["standard"]
+    if name not in available:
+        # The list is cached, so a file saved after it was read needs one fresh scan
+        _attribute_files.cache_clear()
+        available = get_available_attribute_files(file_extension) + ["standard"]
+    if name not in available:
+        raise ValueError(f"{label} '{name}' not found. Available: {sorted(set(available))}")
+
+
 def require_selection_filter(filter_name: str) -> None:
     """
     Check that a saved Tekla selection filter with this name exists.
@@ -1122,10 +1145,4 @@ def require_selection_filter(filter_name: str) -> None:
     Raises:
         ValueError: If no such filter is available.
     """
-    available = get_available_attribute_files(".SObjGrp") + ["standard"]
-    if filter_name not in available:
-        # The list is cached, so a filter saved after it was read needs one fresh scan
-        _attribute_files.cache_clear()
-        available = get_available_attribute_files(".SObjGrp") + ["standard"]
-    if filter_name not in available:
-        raise ValueError(f"Filter '{filter_name}' not found. Available filters: {available}")
+    require_attribute_file(filter_name, ".SObjGrp", "Filter")

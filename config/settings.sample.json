@@ -31,6 +31,7 @@
     },
     "drawings": {
         "timeout": 120,
+        "max_new_drawings": 500,
         "output_dir": ".\\PlotFiles",
         "export": {
             "default_export_settings": ""

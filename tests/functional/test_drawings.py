@@ -6,6 +6,7 @@ open/close drawing, view listing, move, scale, and delete operations.
 """
 
 import os
+import sys
 import tempfile
 from pathlib import Path
 
@@ -20,6 +21,7 @@ from tekla_mcp_server.providers.drawings_provider import (
     check_drawing_collisions,
     check_for_unmarked_objects,
     close_drawing,
+    create_drawings,
     create_section_view,
     delete_clouds,
     delete_views,
@@ -37,9 +39,10 @@ from tekla_mcp_server.providers.drawings_provider import (
     set_views_attributes,
     update_drawings,
 )
+from tekla_mcp_server.tekla.loader import Assembly, AssemblyDrawing, CastUnitDrawing, ModelObject, Operation, Part, SinglePartDrawing
 from tekla_mcp_server.tekla.wrappers.drawing_handler import TeklaDrawingHandler
 from tekla_mcp_server.tekla.wrappers.model import TeklaModel
-from tekla_mcp_server.utils import resolve_model_relative_dir
+from tekla_mcp_server.utils import normalize_guid, resolve_model_relative_dir
 
 
 def _skip_if_drawings_selected():
@@ -1475,3 +1478,204 @@ class TestCheckForUnmarkedObjects:
         for detail in details:
             assert detail["mark_scope"] == "assembly"
         close_drawing(save=False)
+
+
+# Drawing class and the property that names the drawing's model object, per drawing type
+_CREATED_DRAWINGS = {
+    "assembly": (AssemblyDrawing, "AssemblyIdentifier"),
+    "cast_unit": (CastUnitDrawing, "CastUnitIdentifier"),
+    "single_part": (SinglePartDrawing, "PartIdentifier"),
+}
+
+
+def _element_drawing_type(assembly: Assembly) -> str | None:
+    """Return the drawing type `create_drawings` picks for a top-level assembly, or None for other assembly types."""
+    assembly_type = assembly.GetAssemblyType()
+    if assembly_type in (Assembly.AssemblyTypeEnum.PRECAST_ASSEMBLY, Assembly.AssemblyTypeEnum.IN_SITU_ASSEMBLY):
+        return "cast_unit"
+    if assembly_type in (Assembly.AssemblyTypeEnum.STEEL_ASSEMBLY, Assembly.AssemblyTypeEnum.TIMBER_ASSEMBLY):
+        return "assembly"
+    return None
+
+
+def _drawn_objects(drawing_type: str) -> dict[int, list]:
+    """Return the existing drawings of a drawing type by the ID of their model object."""
+    drawing_class, identifier_property = _CREATED_DRAWINGS[drawing_type]
+    drawn: dict[int, list] = {}
+    for drawing in TeklaDrawingHandler().get_all_drawings():
+        if isinstance(drawing.drawing, drawing_class):
+            drawn.setdefault(getattr(drawing.drawing, identifier_property).ID, []).append(drawing.drawing)
+    return drawn
+
+
+def _has_no_drawing(obj, drawn: dict[int, list]) -> bool:
+    """Return whether no object with the position of `obj` has a drawing in `drawn`."""
+    same_position = {obj.Identifier.ID} | {o.Identifier.ID for o in Operation.GetSimilarNumberedObjects(obj)}
+    return not same_position & drawn.keys()
+
+
+class TestCreateDrawings:
+    """Tests for create_drawings against the live model. Drawings the tests create are deleted again."""
+
+    # Objects to look at when searching for one without a drawing, keeps big models fast
+    MAX_CANDIDATES = 5000
+
+    @pytest.fixture(autouse=True)
+    def ensure_no_open_drawing(self):
+        """Close any open drawing before and after each test."""
+        handler = TeklaDrawingHandler()
+        if handler.get_active_drawing() is not None:
+            handler.close_active_drawing()
+        yield
+        if handler.get_active_drawing() is not None:
+            close_drawing(save=False)
+
+    def _create_and_clean_up(self, guid: str, drawing_type: str, object_id: int) -> dict:
+        """Create drawings for one object, check the new drawing is in the drawing list, delete it and return the result."""
+        sc = create_drawings(guids=[guid]).structured_content
+        marks = {entry["drawing_mark"] for entry in sc.get("created", [])}
+        new = [d for d in _drawn_objects(drawing_type).get(object_id, []) if d.Mark in marks]
+        for drawing in new:
+            drawing.Delete()
+        assert len(new) == len(marks), f"created drawings missing from the drawing list: {sc}"
+        return sc
+
+    @pytest.fixture
+    def drawn_element(self):
+        """Return (guid, drawing type, existing marks, assembly) of a numbered top-level assembly that has an element drawing."""
+        model = TeklaModel()
+        for drawing_type in ("cast_unit", "assembly"):
+            for object_id, drawings in _drawn_objects(drawing_type).items():
+                obj = model.get_object_by_id(object_id)
+                if obj is not None and Operation.IsNumberingUpToDate(obj):
+                    return normalize_guid(obj.Identifier.GUID.ToString()), drawing_type, {d.Mark for d in drawings}, obj
+        pytest.skip("No numbered assembly or cast unit with a drawing in the model")
+
+    @pytest.fixture
+    def undrawn_element(self):
+        """Return (guid, drawing type, object ID) of a numbered top-level assembly whose position has no element drawing."""
+        drawn = {drawing_type: _drawn_objects(drawing_type) for drawing_type in ("assembly", "cast_unit")}
+        objects = TeklaModel().model.GetModelObjectSelector().GetAllObjectsWithType(ModelObject.ModelObjectEnum.ASSEMBLY)
+        for _ in range(self.MAX_CANDIDATES):
+            if not objects.MoveNext():
+                break
+            assembly = objects.Current
+            if assembly.GetAssembly() is not None or not Operation.IsNumberingUpToDate(assembly):
+                continue
+            drawing_type = _element_drawing_type(assembly)
+            if drawing_type is not None and _has_no_drawing(assembly, drawn[drawing_type]):
+                return normalize_guid(assembly.Identifier.GUID.ToString()), drawing_type, assembly.Identifier.ID
+        pytest.skip(f"No numbered assembly or cast unit without a drawing among the first {self.MAX_CANDIDATES} assemblies")
+
+    @pytest.fixture
+    def undrawn_steel_part_in_cast_unit(self):
+        """Return (guid, part ID) of a numbered steel part in a concrete cast unit whose part position has no single-part drawing."""
+        drawn = _drawn_objects("single_part")
+        objects = TeklaModel().model.GetModelObjectSelector().GetAllObjects()
+        for _ in range(self.MAX_CANDIDATES):
+            if not objects.MoveNext():
+                break
+            part = objects.Current
+            if not isinstance(part, Part) or not Operation.IsNumberingUpToDate(part):
+                continue
+            assembly = part.GetAssembly()
+            top = assembly.GetAssembly() or assembly if assembly is not None else None
+            is_steel, material_type = part.GetReportProperty("MATERIAL_TYPE", str())
+            if top is not None and _element_drawing_type(top) == "cast_unit" and is_steel and material_type == "STEEL" and _has_no_drawing(part, drawn):
+                return normalize_guid(part.Identifier.GUID.ToString()), part.Identifier.ID
+        pytest.skip(f"No numbered steel part in a cast unit without a drawing among the first {self.MAX_CANDIDATES} objects")
+
+    def test_position_with_a_drawing_is_skipped(self, drawn_element):
+        """An element that already has a drawing gets no second one."""
+        guid, drawing_type, marks, _ = drawn_element
+        sc = create_drawings(guids=[guid]).structured_content
+        assert sc["created"] == [] and sc["failed"] == [], sc
+        [skipped] = sc["skipped"]
+        assert skipped["reason"] == "has_drawing"
+        assert skipped["drawing_type"] == drawing_type
+        assert skipped["drawing_mark"] in marks
+
+    def test_parts_of_one_element_share_its_drawing(self, drawn_element):
+        """A concrete main part and its cast unit resolve to one drawing, reported under the GUID given first."""
+        guid, drawing_type, _, assembly = drawn_element
+        main = assembly.GetMainPart()
+        _, material_type = main.GetReportProperty("MATERIAL_TYPE", str())
+        if drawing_type != "cast_unit" or material_type == "STEEL":
+            pytest.skip("Needs a drawn cast unit with a concrete main part")
+        main_guid = normalize_guid(main.Identifier.GUID.ToString())
+        sc = create_drawings(guids=[main_guid, guid]).structured_content
+        assert sc["created"] == [] and sc["failed"] == [], sc
+        reasons = {entry["guid"]: entry for entry in sc["skipped"]}
+        assert (reasons[main_guid]["reason"], reasons[main_guid]["drawing_type"]) == ("has_drawing", "cast_unit")
+        assert (reasons[guid]["reason"], reasons[guid]["other_guid"]) == ("same_position_as", main_guid)
+
+    def test_creates_a_drawing_of_the_element_type(self, undrawn_element):
+        """An element without a drawing gets one of its type, and it shows in the drawing list."""
+        guid, drawing_type, object_id = undrawn_element
+        sc = self._create_and_clean_up(guid, drawing_type, object_id)
+        assert sc["status"] == "success", sc
+        assert [entry["drawing_type"] for entry in sc["created"]] == [drawing_type]
+
+    def test_steel_part_in_a_cast_unit_gets_a_single_part_drawing(self, undrawn_steel_part_in_cast_unit):
+        """A steel embed selected as a part gets its own drawing, not the drawing of its cast unit."""
+        guid, part_id = undrawn_steel_part_in_cast_unit
+        sc = self._create_and_clean_up(guid, "single_part", part_id)
+        assert sc["status"] == "success", sc
+        assert [(entry["drawing_type"], entry["guid"]) for entry in sc["created"]] == [("single_part", guid)]
+
+    def test_empty_guids_create_nothing(self):
+        """An empty list acts on nothing, unlike an omitted one that takes the selection."""
+        sc = create_drawings(guids=[]).structured_content
+        assert sc["status"] == "warning"
+        assert sc["created"] == [] and sc["skipped"] == [] and sc["failed"] == []
+
+    def test_open_drawing_is_refused(self, drawn_element):
+        """Tekla cannot insert a drawing while another is open, so the tool stops first."""
+        marks = get_drawings().structured_content.get("marks", [])
+        if not marks:
+            pytest.skip("No drawing in the model to open")
+        open_drawing(mark=marks[0])
+        sc = create_drawings(guids=[drawn_element[0]]).structured_content
+        assert sc["status"] == "error"
+        assert "close_drawing" in sc["message"]
+
+    def test_unknown_settings_are_refused(self, undrawn_element):
+        """Tekla silently falls back for a missing settings file, so the tool checks the name first."""
+        guid, drawing_type, object_id = undrawn_element
+        sc = create_drawings(guids=[guid], **{f"{drawing_type}_settings": "MCP_TEST_NO_SUCH_SETTINGS"}).structured_content
+        assert sc["status"] == "error"
+        assert "MCP_TEST_NO_SUCH_SETTINGS" in sc["message"]
+        assert object_id not in _drawn_objects(drawing_type)
+
+    def test_too_many_new_drawings_are_refused(self, monkeypatch):
+        """A batch over the cap creates nothing, so a client timeout cannot hide created drawings."""
+        drawn = {drawing_type: _drawn_objects(drawing_type) for drawing_type in ("assembly", "cast_unit")}
+        guids: list[str] = []
+        covered: set[int] = set()
+        objects = TeklaModel().model.GetModelObjectSelector().GetAllObjectsWithType(ModelObject.ModelObjectEnum.ASSEMBLY)
+        for _ in range(self.MAX_CANDIDATES):
+            if len(guids) == 2 or not objects.MoveNext():
+                break
+            assembly = objects.Current
+            drawing_type = _element_drawing_type(assembly)
+            if assembly.GetAssembly() is not None or drawing_type is None or not Operation.IsNumberingUpToDate(assembly):
+                continue
+            # Twins share one drawing, so take only one object per position
+            same_position = {assembly.Identifier.ID} | {o.Identifier.ID for o in Operation.GetSimilarNumberedObjects(assembly)}
+            if not same_position & covered and _has_no_drawing(assembly, drawn[drawing_type]):
+                covered |= same_position
+                guids.append(normalize_guid(assembly.Identifier.GUID.ToString()))
+        if len(guids) < 2:
+            pytest.skip("Fewer than two numbered positions without a drawing in the model")
+        # The package exports a provider named like the module, so take the module itself
+        monkeypatch.setattr(sys.modules["tekla_mcp_server.providers.drawings_provider"], "get_max_new_drawings", lambda: 1)
+        before = {(type(d.drawing).__name__, d.mark) for d in TeklaDrawingHandler().get_all_drawings()}
+        try:
+            sc = create_drawings(guids=guids).structured_content
+        finally:
+            new = [d.drawing for d in TeklaDrawingHandler().get_all_drawings() if (type(d.drawing).__name__, d.mark) not in before]
+            for drawing in new:
+                drawing.Delete()
+        assert sc["status"] == "error", sc
+        assert "at most 1 per call" in sc["message"]
+        assert new == []

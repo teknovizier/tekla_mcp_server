@@ -465,6 +465,18 @@ def get_export_timeout() -> float:
     return float(_load_settings().get("drawings", {}).get("timeout", 120))
 
 
+def get_max_new_drawings() -> int:
+    """
+    Get the maximum number of drawings one `create_drawings` call may create.
+
+    A bigger batch can outlast the MCP client's timeout, so the tool refuses it.
+
+    Returns:
+        Maximum number of new drawings (default 500)
+    """
+    return int(_load_settings().get("drawings", {}).get("max_new_drawings", 500))
+
+
 def get_macro_timeout() -> float:
     """
     Get the maximum time in seconds to wait for a Tekla macro to finish.
