@@ -15,6 +15,8 @@ if os.getenv("CI") == "true":
 
 from unittest.mock import MagicMock, patch
 
+from fastmcp.tools import ToolResult
+
 import numpy as np
 
 from tekla_mcp_server.geometry import OrientedBox, aabb
@@ -266,3 +268,29 @@ class TestOrphanRebarGeometryUnreadable:
         by_guid = {orphan["object_guid"]: orphan for orphan in result["orphaned"]}
         assert by_guid["R1"]["issues"] == ["geometry_unreadable"]
         assert "issues" not in by_guid["R2"]
+
+
+class TestNumberModifiedObjects:
+    """The tool installs the bundled macro, runs it and returns only once Tekla finished it."""
+
+    def _number(self, macro_status: str) -> tuple[dict, MagicMock]:
+        calls = MagicMock()
+        calls.run.return_value = ToolResult(structured_content={"status": macro_status})
+        with (
+            patch.object(operations_module, "ensure_macro_installed", calls.install),
+            patch.object(operations_module, "run_macro", calls.run),
+            patch.object(operations_module, "wait_for_macro", calls.wait),
+        ):
+            result = operations_module.number_modified_objects().structured_content
+        return result, calls
+
+    def test_installs_runs_and_waits_in_order(self):
+        result, calls = self._number("success")
+        assert result["status"] == "success"
+        assert [call[0] for call in calls.mock_calls] == ["install", "run", "wait"]
+        assert calls.install.call_args.kwargs["category"] == "modeling"
+
+    def test_failed_macro_reports_error_without_waiting(self):
+        result, calls = self._number("error")
+        assert result["status"] == "error"
+        calls.wait.assert_not_called()

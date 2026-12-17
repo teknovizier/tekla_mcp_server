@@ -319,7 +319,7 @@ For example, in Claude Desktop:
 | `*.json` | Settings and the files described above, copied from the `*.sample.json` files |
 | `context/` | Default `project://context` folder |
 | `attributes/` | Base export, print and collision-layer settings installed into the model by the drawing tools |
-| `macros/modeling/` | Macros installed into `XS_MACRO_DIRECTORY` by `print_drawings`, `export_drawings`, `explode_components`, `select_model_objects_from_drawings` and the drawing checks |
+| `macros/modeling/` | Macros installed into `XS_MACRO_DIRECTORY` by `print_drawings`, `export_drawings`, `explode_components`, `select_model_objects_from_drawings`, `number_modified_objects` and the drawing checks |
 
 Without `attributes/` and `macros/`, the tools that depend on them fail with a "Bundled ... not found" error.
 

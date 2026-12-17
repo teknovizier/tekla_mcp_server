@@ -12,7 +12,7 @@ import pytest
 from tekla_mcp_server.config import get_advanced_option_directories
 from tekla_mcp_server.models import AttachmentPair, BeamInput, PanelInput, PointInput
 from tekla_mcp_server.providers.modeling_provider import move_elements, place_beams, place_panels
-from tekla_mcp_server.providers.properties_provider import get_elements_cut_parts
+from tekla_mcp_server.providers.properties_provider import get_elements_cut_parts, get_elements_properties, set_elements_properties
 from tekla_mcp_server.providers.operations_provider import (
     attach_rebars,
     attach_assemblies,
@@ -23,6 +23,7 @@ from tekla_mcp_server.providers.operations_provider import (
     cut_elements_with_cutters,
     find_nearby_elements,
     convert_cut_parts_to_real_parts,
+    number_modified_objects,
     run_macro,
 )
 from tekla_mcp_server.tekla.loader import Beam, BooleanPart, Point, Polygon, SingleRebar, TransformationPlane, Vector
@@ -347,6 +348,35 @@ def test_run_macro_nonexistent():
     """Tests that run_macro returns an error for non-existent macro."""
     result = run_macro(macro_name="NonExistentMacro.cs")
     assert result.structured_content["status"] == "error"
+
+
+def _position(element) -> str:
+    """Returns the part position string of the element, which ends in '(?)' while its number is stale."""
+    TeklaModel.select_objects([element])
+    return get_elements_properties(mode="compact").structured_content["elements"][0]["position"]
+
+
+def test_number_modified_objects_clears_stale_number(model_objects):
+    """Tests that a modified part loses its '(?)' marker after numbering."""
+    wall = model_objects["test_wall7"]
+    TeklaModel.select_objects([wall])
+    set_elements_properties(profile="2000*160")
+    assert _position(wall).endswith("(?)")
+
+    result = number_modified_objects()
+    assert result.structured_content["status"] == "success"
+    assert "(?)" not in _position(wall)
+
+
+def test_number_modified_objects_keeps_numbers_of_unchanged_parts(model_objects):
+    """Tests that numbering with nothing modified succeeds and leaves positions as they are."""
+    wall = model_objects["test_wall8"]
+    number_modified_objects()
+    before = _position(wall)
+
+    result = number_modified_objects()
+    assert result.structured_content["status"] == "success"
+    assert _position(wall) == before
 
 
 def test_check_for_invalid_objects_no_selection():

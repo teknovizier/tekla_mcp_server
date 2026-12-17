@@ -663,6 +663,29 @@ def select_model_objects_from_drawings() -> ToolResult:
     return ToolResult(structured_content={"status": "success"})
 
 
+@operations_provider.tool(tags={"operations"}, annotations={"readOnlyHint": False, "destructiveHint": True})
+@mcp_handler(scope="tool")
+def number_modified_objects() -> ToolResult:
+    """
+    Number the modified objects in the model.
+
+    Runs Tekla's 'Number modified objects' and assigns the numbers it previews,
+    so parts and assemblies marked '(?)' get their numbers. Run it after changing
+    the model and before creating drawings or reports. Tested only on Tekla 2026.
+    """
+    # The macro drives the Numbering Preview window, so it depends on the Tekla version (tested only on Tekla 2026)
+    NUMBER_MODIFIED_MACRO = "TeklaMCPNumberModifiedObjects.cs"
+    ensure_macro_installed(NUMBER_MODIFIED_MACRO, category="modeling")
+
+    macro_result = run_macro(macro_name=NUMBER_MODIFIED_MACRO)
+    if macro_result.structured_content.get("status") != "success":
+        raise RuntimeError("Numbering macro failed to start")
+    # RunMacro only starts the macro, report success once the numbering has finished
+    wait_for_macro(NUMBER_MODIFIED_MACRO)
+
+    return ToolResult(structured_content={"status": "success"})
+
+
 @operations_provider.tool(tags={"operations"}, annotations={"readOnlyHint": True, "destructiveHint": False})
 @mcp_handler(scope="tool")
 def check_for_orphans(
