@@ -24,6 +24,7 @@ from tekla_mcp_server.providers.drawings_provider import (
     create_drawings,
     create_section_view,
     delete_drawing_objects,
+    delete_drawings,
     delete_views,
     export_drawings,
     get_drawings,
@@ -40,7 +41,8 @@ from tekla_mcp_server.providers.drawings_provider import (
     update_drawings,
 )
 from tekla_mcp_server.tekla.drawing_utils import extract_annotation_content
-from tekla_mcp_server.tekla.loader import Assembly, AssemblyDrawing, CastUnitDrawing, DrawingText, Mark, ModelObject, Operation, Part, Point, SinglePartDrawing
+from tekla_mcp_server.providers.operations_provider import number_modified_objects
+from tekla_mcp_server.tekla.loader import Assembly, AssemblyDrawing, CastUnitDrawing, DrawingText, Mark, Part, Point, PointList, SinglePartDrawing, StraightDimensionSetHandler, Vector
 from tekla_mcp_server.tekla.wrappers.drawing_handler import TeklaDrawingHandler
 from tekla_mcp_server.tekla.wrappers.model import TeklaModel
 from tekla_mcp_server.utils import normalize_guid, resolve_model_relative_dir
@@ -93,34 +95,165 @@ def ga_mark():
 
 
 @pytest.fixture(scope="module")
-def cu_mark():
-    """Return the mark of a cast unit drawing in the model."""
-    result = get_drawings(drawing_type="C")
-    marks = result.structured_content.get("marks", [])
-    if not marks:
-        pytest.skip("No cast unit drawings available in model")
-    return marks[0]
+def cu_mark(mcp_test_drawings):
+    """Return the mark of the cast unit drawing of a new MCP_TEST_ wall."""
+    return mcp_test_drawings["cast_unit"]
 
 
 @pytest.fixture(scope="module")
-def assembly_mark():
-    """Return the mark of a assembly drawing in the model."""
-    result = get_drawings(drawing_type="A")
-    marks = result.structured_content.get("marks", [])
-    if not marks:
-        pytest.skip("No assembly drawings available in model")
-    return marks[0]
+def spare_mark(mcp_test_drawings):
+    """Return the mark of a second cast unit drawing, for tests that change drawing properties."""
+    return mcp_test_drawings["cast_unit_spare"]
+
+
+@pytest.fixture
+def scratch_mark(mcp_test_drawings):
+    """Create a cast unit drawing of a wall that has none for a test that changes it, and delete it afterwards."""
+    sc = create_drawings(guids=[mcp_test_drawings["undrawn_wall2_guid"]]).structured_content
+    assert sc["status"] == "success", sc
+    mark = sc["created"][0]["drawing_mark"]
+    yield mark
+    handler = TeklaDrawingHandler()
+    if handler.get_active_drawing() is not None:
+        handler.close_active_drawing(save=False)
+    found, _ = handler.find_drawings_by_marks([mark])
+    for drawing in found:
+        drawing.delete()
+
+
+@pytest.fixture(scope="module")
+def assembly_mark(mcp_test_drawings):
+    """Return the mark of the assembly drawing of a new MCP_TEST_ steel beam."""
+    return mcp_test_drawings["assembly"]
+
+
+class TestNothingSelected:
+    """
+    Tools that fall back to the Document Manager selection fail when nothing is selected.
+
+    Runs first in the module, because print, export and the DXF checks leave drawings selected
+    in the Document Manager and the API cannot clear that selection.
+    """
+
+    @pytest.mark.parametrize(
+        ("tool", "kwargs", "text"),
+        [
+            (get_drawings_properties, {}, ""),
+            (print_drawings, {}, "no drawings"),
+            (export_drawings, {}, "no drawings"),
+            (set_drawings_properties, {"title1": "MCP_TEST_TITLE1"}, ""),
+            (set_drawings_issue_state, {"action": "issue"}, ""),
+            (update_drawings, {}, ""),
+            (check_drawing_collisions, {}, ""),
+            (check_for_unattached_dimensions, {}, ""),
+        ],
+    )
+    def test_no_marks_and_nothing_selected_is_an_error(self, tool, kwargs, text):
+        _skip_if_drawings_selected()
+        sc = tool(**kwargs).structured_content
+        assert sc["status"] == "error"
+        assert text in sc["message"].lower()
+
+
+class TestMcpTestDrawings:
+    """Tests on the drawings the `mcp_test_drawings` fixture creates for new MCP_TEST_ objects."""
+
+    def test_every_kind_of_drawing_was_created(self, mcp_test_drawings):
+        """Cast unit, single-part and assembly drawings exist with their own marks."""
+        marks = {mcp_test_drawings[k] for k in ("cast_unit", "cast_unit_spare", "single_part", "assembly")}
+        assert len(marks) == 4
+        drawings = get_drawings_properties(marks=sorted(marks)).structured_content["drawings"]
+        assert {d["mark"] for d in drawings} == marks
+        assert {d["drawing_type"] for d in drawings} == {"C", "W", "A"}
+
+    def test_cast_unit_drawing_has_views(self, cu_mark):
+        """A new cast unit drawing has views, and the wall is in them."""
+        open_drawing(mark=cu_mark)
+        try:
+            views = get_drawing_views().structured_content["views"]
+            assert {"FrontView", "SectionView"} <= {v["view_type"] for v in views}
+        finally:
+            close_drawing(save=False)
+
+    def test_wall_reinforcement_is_in_the_drawing(self, cu_mark):
+        """The mesh bars of the wall are drawn, so the mark check sees reinforcement."""
+        open_drawing(mark=cu_mark)
+        try:
+            sc = check_for_unmarked_objects().structured_content
+            assert sc["counts_by_category"]["reinforcement"]["total"] > 0
+        finally:
+            close_drawing(save=False)
+
+
+class TestDeleteDrawings:
+    """Tests for delete_drawings. Deletes a throwaway drawing it creates itself."""
+
+    @pytest.fixture
+    def throwaway_mark(self, mcp_test_drawings):
+        """Create a cast unit drawing for a wall that has none, and remove it again if the test did not."""
+        sc = create_drawings(guids=[mcp_test_drawings["undrawn_wall_guid"]]).structured_content
+        assert sc["status"] == "success", sc
+        mark = sc["created"][0]["drawing_mark"]
+        yield mark
+        found, _ = TeklaDrawingHandler().find_drawings_by_marks([mark])
+        for drawing in found:
+            drawing.delete()
+
+    def test_delete_removes_the_drawing(self, throwaway_mark, mcp_test_drawings):
+        """The drawing is gone from the drawing list afterwards."""
+        sc = delete_drawings(marks=[throwaway_mark]).structured_content
+        assert sc["status"] == "success"
+        assert sc["deleted_marks"] == [throwaway_mark]
+        assert throwaway_mark not in get_drawings().structured_content["marks"]
+        # Only the drawing goes, the wall it was made for stays
+        assert list(TeklaModel().get_objects_by_guid([mcp_test_drawings["undrawn_wall_guid"]]))
+
+    def test_unknown_mark_deletes_nothing(self, mcp_test_drawings):
+        """A mark with no drawing fails the whole call, so the valid mark stays."""
+        mark = mcp_test_drawings["single_part"]
+        result = delete_drawings(marks=[mark, "MCP_NONEXISTENT_MARK"])
+        assert result.structured_content["status"] == "error"
+        assert mark in get_drawings().structured_content["marks"]
+
+    def test_open_drawing_is_refused(self, mcp_test_drawings):
+        """An open drawing is not deleted."""
+        mark = mcp_test_drawings["single_part"]
+        open_drawing(mark=mark)
+        try:
+            assert delete_drawings(marks=[mark]).structured_content["status"] == "error"
+        finally:
+            close_drawing(save=False)
+        assert mark in get_drawings().structured_content["marks"]
+
+    def test_empty_marks_are_an_error(self):
+        """An empty list is rejected and never falls back to the selection."""
+        assert delete_drawings(marks=[]).structured_content["status"] == "error"
+
+    def test_issued_drawing_is_refused_until_unissued(self, throwaway_mark):
+        """An issued drawing is kept, and goes once it is unissued."""
+        assert set_drawings_issue_state(marks=[throwaway_mark], action="issue").structured_content["status"] == "success"
+        try:
+            assert delete_drawings(marks=[throwaway_mark]).structured_content["status"] == "error"
+            assert throwaway_mark in get_drawings().structured_content["marks"]
+        finally:
+            set_drawings_issue_state(marks=[throwaway_mark], action="unissue")
+        assert delete_drawings(marks=[throwaway_mark]).structured_content["status"] == "success"
 
 
 class TestGetDrawings:
     """Tests for get_drawings function."""
 
-    def test_get_drawings_no_filters(self):
-        """Call get_drawings without any arguments."""
+    def test_get_drawings_no_filters(self, mcp_test_drawings):
+        """Call get_drawings without any arguments, the new MCP_TEST_ drawings are listed."""
         result = get_drawings()
 
         assert result.structured_content["status"] == "success"
-        assert result.structured_content["matched_count"] >= 3
+        assert {mcp_test_drawings[k] for k in ("cast_unit", "cast_unit_spare", "single_part", "assembly")} <= set(result.structured_content["marks"])
+
+    @pytest.mark.parametrize(("drawing_type", "kind"), [("C", "cast_unit"), ("W", "single_part"), ("A", "assembly")])
+    def test_get_drawings_by_type(self, mcp_test_drawings, drawing_type, kind):
+        """The type filter returns the new drawing of that type."""
+        assert mcp_test_drawings[kind] in get_drawings(drawing_type=drawing_type).structured_content["marks"]
 
     def test_get_drawings_invalid_type(self):
         """Invalid drawing type is rejected."""
@@ -137,13 +270,6 @@ class TestGetDrawings:
 
 class TestGetDrawingsProperties:
     """Tests for get_drawings_properties function."""
-
-    def test_get_drawings_properties_no_args(self):
-        """Call get_drawings_properties without arguments (no selection)."""
-        _skip_if_drawings_selected()
-        result = get_drawings_properties()
-
-        assert result.structured_content["status"] == "error"
 
     def test_get_drawings_properties_with_mark(self):
         """Get a GA drawing and check its properties."""
@@ -199,13 +325,37 @@ class TestEmptyMarks:
 class TestPrintDrawings:
     """Tests for print_drawings function."""
 
-    def test_print_drawings_no_drawings_selected(self):
-        """Call without selecting any drawings."""
-        _skip_if_drawings_selected()
-        result = print_drawings()
+    @pytest.fixture(autouse=True)
+    def ensure_no_open_drawing_and_clean_output(self):
+        """Printing requires no open drawing, and the PDFs this test creates are removed again."""
+        handler = TeklaDrawingHandler()
+        if handler.get_active_drawing() is not None:
+            handler.close_active_drawing(save=False)
+        output_dir = Path(resolve_model_relative_dir(get_export_output_dir(), TeklaModel().model_path))
+        before = set(output_dir.glob("*")) if output_dir.is_dir() else set()
+        yield
+        if output_dir.is_dir():
+            for path in set(output_dir.glob("*")) - before:
+                path.unlink(missing_ok=True)
 
-        assert result.structured_content["status"] == "error"
-        assert "no drawings" in result.structured_content["message"].lower()
+    def test_print_new_drawing_makes_a_pdf(self, cu_mark):
+        """A new cast unit drawing prints to one PDF file."""
+        sc = print_drawings(marks=[cu_mark]).structured_content
+        assert sc["status"] == "success", sc
+        assert sc["total"] == 1 and sc["exported"] == 1
+        assert len(sc["files"]) == 1 and sc["files"][0].lower().endswith(".pdf")
+
+    def test_print_open_drawing_is_refused(self, cu_mark):
+        """A drawing that is open blocks printing."""
+        open_drawing(mark=cu_mark)
+        try:
+            assert print_drawings(marks=[cu_mark]).structured_content["status"] == "error"
+        finally:
+            close_drawing(save=False)
+
+    def test_print_unknown_mark_prints_nothing(self):
+        """A mark with no drawing fails the whole call."""
+        assert print_drawings(marks=["MCP_NONEXISTENT_MARK"]).structured_content["status"] == "error"
 
 
 class TestExportDrawings:
@@ -236,27 +386,19 @@ class TestExportDrawings:
             for path in set(output_dir.glob("*")) - before:
                 path.unlink(missing_ok=True)
 
-    def test_export_drawings_no_drawings_selected(self):
-        """Call without selecting any drawings and no marks."""
-        _skip_if_drawings_selected()
-        result = export_drawings()
-
-        assert result.structured_content["status"] == "error"
-        assert "no drawings" in result.structured_content["message"].lower()
-
-    def test_export_drawings_open_drawing_rejected(self, ga_mark):
+    def test_export_drawings_open_drawing_rejected(self, cu_mark):
         """Export is rejected while a drawing is open."""
-        open_drawing(mark=ga_mark)
+        open_drawing(mark=cu_mark)
         try:
-            result = export_drawings(marks=[ga_mark])
+            result = export_drawings(marks=[cu_mark])
             assert result.structured_content["status"] == "error"
             assert "open" in result.structured_content["message"].lower()
         finally:
             close_drawing(save=False)
 
-    def test_export_drawings_on_the_go_dxf(self, ga_mark):
+    def test_export_drawings_on_the_go_dxf(self, cu_mark):
         """On-the-go DXF export produces a file in the configured output folder."""
-        result = export_drawings(marks=[ga_mark], drawing_format="dxf")
+        result = export_drawings(marks=[cu_mark], drawing_format="dxf")
         sc = result.structured_content
 
         assert sc["status"] == "success"
@@ -264,9 +406,9 @@ class TestExportDrawings:
         assert sc["exported"] >= 1
         assert all(name.endswith(".dxf") for name in sc["files"])
 
-    def test_export_drawings_dwg_version(self, ga_mark):
+    def test_export_drawings_dwg_version(self, cu_mark):
         """DWG export at a non-default version produces a .dwg file."""
-        result = export_drawings(marks=[ga_mark], drawing_format="dwg", version="2013")
+        result = export_drawings(marks=[cu_mark], drawing_format="dwg", version="2013")
         sc = result.structured_content
 
         assert sc["status"] == "success"
@@ -274,33 +416,33 @@ class TestExportDrawings:
         assert sc["version"] == "2013"
         assert all(name.endswith(".dwg") for name in sc["files"])
 
-    def test_export_drawings_invalid_version_rejected(self, ga_mark):
+    def test_export_drawings_invalid_version_rejected(self, cu_mark):
         """An unsupported version is rejected by enum validation."""
-        result = export_drawings(marks=[ga_mark], version="2018")
+        result = export_drawings(marks=[cu_mark], version="2018")
 
         assert result.structured_content["status"] == "error"
 
-    def test_export_drawings_invalid_version_string_rejected(self, ga_mark):
+    def test_export_drawings_invalid_version_string_rejected(self, cu_mark):
         """A non-numeric version string is rejected by enum validation."""
-        result = export_drawings(marks=[ga_mark], version="abc")
+        result = export_drawings(marks=[cu_mark], version="abc")
 
         assert result.structured_content["status"] == "error"
 
-    def test_export_drawings_invalid_format_rejected(self, ga_mark):
+    def test_export_drawings_invalid_format_rejected(self, cu_mark):
         """An unsupported format is rejected by enum validation."""
-        result = export_drawings(marks=[ga_mark], drawing_format="pdf")
+        result = export_drawings(marks=[cu_mark], drawing_format="pdf")
 
         assert result.structured_content["status"] == "error"
 
-    def test_export_drawings_nonexistent_setting_rejected(self, ga_mark):
+    def test_export_drawings_nonexistent_setting_rejected(self, cu_mark):
         """A named setting that does not exist in Document Manager is rejected."""
-        result = export_drawings(marks=[ga_mark], export_settings="MCP_TEST_NONEXISTENT_SETTING")
+        result = export_drawings(marks=[cu_mark], export_settings="MCP_TEST_NONEXISTENT_SETTING")
 
         assert result.structured_content["status"] == "error"
 
-    def test_export_drawings_dgn(self, ga_mark):
+    def test_export_drawings_dgn(self, cu_mark):
         """DGN export produces a .dgn file, defaulting to version 2010."""
-        result = export_drawings(marks=[ga_mark], drawing_format="dgn")
+        result = export_drawings(marks=[cu_mark], drawing_format="dgn")
         sc = result.structured_content
 
         assert sc["status"] == "success"
@@ -308,59 +450,59 @@ class TestExportDrawings:
         assert sc["version"] == "2010"
         assert all(name.endswith(".dgn") for name in sc["files"])
 
-    def test_export_drawings_dgn_with_version(self, ga_mark):
+    def test_export_drawings_dgn_with_version(self, cu_mark):
         """DGN accepts an explicit version, same as DWG/DXF."""
-        result = export_drawings(marks=[ga_mark], drawing_format="dgn", version="2013")
+        result = export_drawings(marks=[cu_mark], drawing_format="dgn", version="2013")
         sc = result.structured_content
 
         assert sc["status"] == "success"
         assert sc["version"] == "2013"
 
-    def test_export_drawings_rejects_non_existent_absolute_dir(self, ga_mark):
+    def test_export_drawings_rejects_non_existent_absolute_dir(self, cu_mark):
         """On-the-go export errors when output_dir is an absolute path that does not exist."""
         non_existent = os.path.join(tempfile.gettempdir(), "MCP_TEST_NONEXISTENT_12345")
         assert not os.path.isdir(non_existent)
         with patch("tekla_mcp_server.providers.drawings_provider.get_export_output_dir", return_value=non_existent):
             with patch("tekla_mcp_server.providers.drawings_provider.get_default_export_settings", return_value=""):
-                result = export_drawings(marks=[ga_mark])
+                result = export_drawings(marks=[cu_mark])
                 sc = result.structured_content
                 assert sc["status"] == "error"
                 assert "does not exist" in sc["message"]
 
-    def test_export_drawings_rejects_non_existent_relative_dir(self, ga_mark):
+    def test_export_drawings_rejects_non_existent_relative_dir(self, cu_mark):
         """On-the-go export errors when output_dir is a relative path that does not exist."""
         with patch("tekla_mcp_server.providers.drawings_provider.get_export_output_dir", return_value=".\\MCP_TEST_NONEXISTENT_REL"):
             with patch("tekla_mcp_server.providers.drawings_provider.get_default_export_settings", return_value=""):
-                result = export_drawings(marks=[ga_mark])
+                result = export_drawings(marks=[cu_mark])
                 sc = result.structured_content
                 assert sc["status"] == "error"
                 assert "does not exist" in sc["message"]
 
-    def test_export_drawings_accepts_existing_absolute_dir(self, ga_mark):
+    def test_export_drawings_accepts_existing_absolute_dir(self, cu_mark):
         """On-the-go export succeeds when output_dir is an existing absolute path."""
         with tempfile.TemporaryDirectory() as tmpdir:
             with patch("tekla_mcp_server.providers.drawings_provider.get_export_output_dir", return_value=tmpdir):
                 with patch("tekla_mcp_server.providers.drawings_provider.get_default_export_settings", return_value=""):
-                    result = export_drawings(marks=[ga_mark], drawing_format="dxf")
+                    result = export_drawings(marks=[cu_mark], drawing_format="dxf")
                     sc = result.structured_content
                     assert sc["status"] == "success"
                     assert sc["format"] == "dxf"
                     assert sc["exported"] >= 1
 
-    def test_export_drawings_rejects_non_existent_dir_dwg(self, ga_mark):
+    def test_export_drawings_rejects_non_existent_dir_dwg(self, cu_mark):
         """Error reported for non-existent dir regardless of format."""
         with patch("tekla_mcp_server.providers.drawings_provider.get_export_output_dir", return_value="Z:\\MCP_TEST_NONEXISTENT_DWG"):
             with patch("tekla_mcp_server.providers.drawings_provider.get_default_export_settings", return_value=""):
-                result = export_drawings(marks=[ga_mark], drawing_format="dwg", version="2013")
+                result = export_drawings(marks=[cu_mark], drawing_format="dwg", version="2013")
                 sc = result.structured_content
                 assert sc["status"] == "error"
                 assert "does not exist" in sc["message"]
 
-    def test_export_drawings_rejects_non_existent_dir_dgn(self, ga_mark):
+    def test_export_drawings_rejects_non_existent_dir_dgn(self, cu_mark):
         """Error reported for non-existent dir with DGN format."""
         with patch("tekla_mcp_server.providers.drawings_provider.get_export_output_dir", return_value="Z:\\MCP_TEST_NONEXISTENT_DGN"):
             with patch("tekla_mcp_server.providers.drawings_provider.get_default_export_settings", return_value=""):
-                result = export_drawings(marks=[ga_mark], drawing_format="dgn")
+                result = export_drawings(marks=[cu_mark], drawing_format="dgn")
                 sc = result.structured_content
                 assert sc["status"] == "error"
                 assert "does not exist" in sc["message"]
@@ -377,18 +519,18 @@ class TestOpenCloseDrawing:
             handler.close_active_drawing()
         yield
 
-    def test_open_drawing(self, ga_mark):
-        """Open a GA drawing."""
-        result = open_drawing(mark=ga_mark)
+    def test_open_drawing(self, cu_mark):
+        """Open a cast unit drawing."""
+        result = open_drawing(mark=cu_mark)
         assert result.structured_content["status"] == "success"
-        assert result.structured_content["drawing_mark"] == ga_mark
-        assert result.structured_content["drawing_type"] == "G"
+        assert result.structured_content["drawing_mark"] == cu_mark
+        assert result.structured_content["drawing_type"] == "C"
         close_drawing(save=False)
 
-    def test_open_drawing_already_open(self, ga_mark):
+    def test_open_drawing_already_open(self, cu_mark):
         """Opening when a drawing is already open raises an error."""
-        open_drawing(mark=ga_mark)
-        result = open_drawing(mark=ga_mark)
+        open_drawing(mark=cu_mark)
+        result = open_drawing(mark=cu_mark)
         assert result.structured_content["status"] == "error"
         close_drawing(save=False)
 
@@ -402,16 +544,16 @@ class TestOpenCloseDrawing:
         result = close_drawing()
         assert result.structured_content["status"] == "error"
 
-    def test_close_drawing_with_save(self, ga_mark):
+    def test_close_drawing_with_save(self, cu_mark):
         """Close a drawing with save=True."""
-        open_drawing(mark=ga_mark)
+        open_drawing(mark=cu_mark)
         result = close_drawing(save=True)
         assert result.structured_content["status"] == "success"
         assert result.structured_content["drawing_is_saved"] is True
 
-    def test_close_drawing_without_save(self, ga_mark):
+    def test_close_drawing_without_save(self, cu_mark):
         """Close a drawing with save=False."""
-        open_drawing(mark=ga_mark)
+        open_drawing(mark=cu_mark)
         result = close_drawing(save=False)
         assert result.structured_content["status"] == "success"
         assert result.structured_content["drawing_is_saved"] is False
@@ -846,15 +988,24 @@ class TestAlignSectionViews:
         result = align_section_views()
         assert result.structured_content["status"] == "error"
 
-    def test_cu_drawing_aligned_zero(self, cu_mark):
+    def test_cu_drawing_aligned_zero(self, spare_mark):
         """CU drawing with no section views returns warning with 0 aligned."""
-        open_drawing(mark=cu_mark)
+        open_drawing(mark=spare_mark)
         result = align_section_views()
         sc = result.structured_content
         assert sc["status"] == "warning"
         assert sc["aligned_count"] == 0
         assert sc["moves"] == []
         assert isinstance(sc["skipped"], list)
+        close_drawing(save=False)
+
+    def test_section_cut_by_the_tool_is_already_aligned(self, cu_mark):
+        """The section `create_section_view` placed sits in projection already, so nothing moves."""
+        open_drawing(mark=cu_mark)
+        sc = align_section_views().structured_content
+        assert sc["status"] == "success"
+        assert sc["aligned_count"] == 0 and sc["moves"] == []
+        assert len(sc["already_aligned"]) == 1
         close_drawing(save=False)
 
     def test_empty_view_keys_aligns_nothing(self, cu_mark):
@@ -1185,37 +1336,31 @@ class TestSetDrawingsProperties:
             handler.close_active_drawing()
         yield
 
-    def test_no_drawings_selected(self):
-        """No marks and nothing selected raises an error."""
-        _skip_if_drawings_selected()
-        result = set_drawings_properties(title1="MCP_TEST_TITLE1")
-        assert result.structured_content["status"] == "error"
-
     def test_invalid_mark(self):
         """A non-existent mark raises an error."""
         result = set_drawings_properties(marks=["MCP_NONEXISTENT_DRAWING"], title1="MCP_TEST_TITLE1")
         assert result.structured_content["status"] == "error"
 
-    def test_no_properties_provided(self, ga_mark):
+    def test_no_properties_provided(self, spare_mark):
         """Calling with only marks and no properties results in no modifications."""
-        result = set_drawings_properties(marks=[ga_mark])
+        result = set_drawings_properties(marks=[spare_mark])
         sc = result.structured_content
         assert sc["status"] == "warning"
         assert sc["modified_count"] == 0
         assert sc["selected_count"] == 1
 
-    def test_set_titles_and_uda(self, ga_mark):
+    def test_set_titles_and_uda(self, spare_mark):
         """Setting titles and a UDA succeeds and is reflected by get_drawings_properties afterwards."""
-        before = get_drawings_properties(marks=[ga_mark]).structured_content["drawings"][0]
+        before = get_drawings_properties(marks=[spare_mark]).structured_content["drawings"][0]
         handler = TeklaDrawingHandler()
-        target_drawing = handler.get_drawings_by_marks([ga_mark])[0]
+        target_drawing = handler.get_drawings_by_marks([spare_mark])[0]
         try:
             checker_before = target_drawing.get_user_property("CHECKER", str)
         except AttributeError:
             checker_before = ""
 
         result = set_drawings_properties(
-            marks=[ga_mark],
+            marks=[spare_mark],
             title1="MCP_TEST_TITLE1",
             title2="MCP_TEST_TITLE2",
             title3="MCP_TEST_TITLE3",
@@ -1230,7 +1375,7 @@ class TestSetDrawingsProperties:
         assert sc["changes_applied"]["udas"] == 1
         assert sc["property_errors"] == []
 
-        after = get_drawings_properties(marks=[ga_mark]).structured_content["drawings"][0]
+        after = get_drawings_properties(marks=[spare_mark]).structured_content["drawings"][0]
         assert after["title1"] == "MCP_TEST_TITLE1"
         assert after["title2"] == "MCP_TEST_TITLE2"
         assert after["title3"] == "MCP_TEST_TITLE3"
@@ -1238,33 +1383,33 @@ class TestSetDrawingsProperties:
 
         # Restore original titles and UDA
         set_drawings_properties(
-            marks=[ga_mark],
+            marks=[spare_mark],
             title1=before["title1"],
             title2=before["title2"],
             title3=before["title3"],
             user_properties={"CHECKER": checker_before},
         )
 
-    def test_set_name(self, ga_mark):
+    def test_set_name(self, spare_mark):
         """Setting the drawing name succeeds and is reflected by get_drawings_properties afterwards."""
-        before = get_drawings_properties(marks=[ga_mark]).structured_content["drawings"][0]
+        before = get_drawings_properties(marks=[spare_mark]).structured_content["drawings"][0]
 
-        result = set_drawings_properties(marks=[ga_mark], name="MCP_TEST_NAME")
+        result = set_drawings_properties(marks=[spare_mark], name="MCP_TEST_NAME")
         sc = result.structured_content
         assert sc["status"] == "success"
         assert sc["modified_count"] == 1
         assert sc["changes_applied"]["name"] == 1
         assert sc["property_errors"] == []
 
-        after = get_drawings_properties(marks=[ga_mark]).structured_content["drawings"][0]
+        after = get_drawings_properties(marks=[spare_mark]).structured_content["drawings"][0]
         assert after["name"] == "MCP_TEST_NAME"
 
         # Restore original name
-        set_drawings_properties(marks=[ga_mark], name=before["name"])
+        set_drawings_properties(marks=[spare_mark], name=before["name"])
 
-    def test_invalid_user_property_type(self, ga_mark):
+    def test_invalid_user_property_type(self, spare_mark):
         """An unsupported UDA value type is reported as a per-property error."""
-        result = set_drawings_properties(marks=[ga_mark], user_properties={"CHECKER": [1, 2, 3]})
+        result = set_drawings_properties(marks=[spare_mark], user_properties={"CHECKER": [1, 2, 3]})
         sc = result.structured_content
         assert sc["property_errors"]
         errors = sc["property_errors"][0]["errors"]
@@ -1282,44 +1427,38 @@ class TestSetDrawingsIssueState:
             handler.close_active_drawing()
         yield
 
-    def test_no_drawings_selected(self):
-        """No marks and nothing selected raises an error."""
-        _skip_if_drawings_selected()
-        result = set_drawings_issue_state(action="issue")
-        assert result.structured_content["status"] == "error"
-
     def test_invalid_mark(self):
         """A non-existent mark raises an error."""
         result = set_drawings_issue_state(marks=["MCP_NONEXISTENT_DRAWING"], action="issue")
         assert result.structured_content["status"] == "error"
 
-    def test_invalid_action(self, ga_mark):
+    def test_invalid_action(self, spare_mark):
         """An unsupported action value is rejected."""
-        result = set_drawings_issue_state(marks=[ga_mark], action="invalid")
+        result = set_drawings_issue_state(marks=[spare_mark], action="invalid")
         assert result.structured_content["status"] == "error"
 
-    def test_issue_then_unissue(self, ga_mark):
+    def test_issue_then_unissue(self, spare_mark):
         """Issuing a drawing sets is_issued, unissuing reverts it."""
         # Make sure we start from a known (unissued) state
-        set_drawings_issue_state(marks=[ga_mark], action="unissue")
+        set_drawings_issue_state(marks=[spare_mark], action="unissue")
 
-        result = set_drawings_issue_state(marks=[ga_mark], action="issue")
+        result = set_drawings_issue_state(marks=[spare_mark], action="issue")
         sc = result.structured_content
         assert sc["status"] == "success"
         assert sc["modified_count"] == 1
         assert sc["errors"] == []
 
-        after_issue = get_drawings_properties(marks=[ga_mark]).structured_content["drawings"][0]
+        after_issue = get_drawings_properties(marks=[spare_mark]).structured_content["drawings"][0]
         assert after_issue["is_issued"] is True
         assert after_issue["issuing_date"] is not None
 
-        result = set_drawings_issue_state(marks=[ga_mark], action="unissue")
+        result = set_drawings_issue_state(marks=[spare_mark], action="unissue")
         sc = result.structured_content
         assert sc["status"] == "success"
         assert sc["modified_count"] == 1
         assert sc["errors"] == []
 
-        after_unissue = get_drawings_properties(marks=[ga_mark]).structured_content["drawings"][0]
+        after_unissue = get_drawings_properties(marks=[spare_mark]).structured_content["drawings"][0]
         assert after_unissue["is_issued"] is False
 
 
@@ -1334,24 +1473,18 @@ class TestUpdateDrawings:
             handler.close_active_drawing()
         yield
 
-    def test_no_drawings_selected(self):
-        """No marks and nothing selected raises an error."""
-        _skip_if_drawings_selected()
-        result = update_drawings()
-        assert result.structured_content["status"] == "error"
-
     def test_invalid_mark(self):
         """A non-existent mark raises an error."""
         result = update_drawings(marks=["MCP_NONEXISTENT_DRAWING"])
         assert result.structured_content["status"] == "error"
 
-    def test_update_up_to_date_drawing(self, ga_mark):
+    def test_update_up_to_date_drawing(self, spare_mark):
         """Updating an already up-to-date, closed drawing is skipped, not an error."""
-        before = get_drawings_properties(marks=[ga_mark]).structured_content["drawings"][0]
+        before = get_drawings_properties(marks=[spare_mark]).structured_content["drawings"][0]
         if before["up_to_date_status"] != "DrawingIsUpToDate":
             pytest.skip("Drawing is not up to date, cannot test the skip path")
 
-        result = update_drawings(marks=[ga_mark])
+        result = update_drawings(marks=[spare_mark])
         sc = result.structured_content
         assert sc["status"] == "success"
         assert sc["selected_count"] == 1
@@ -1359,8 +1492,23 @@ class TestUpdateDrawings:
         assert sc["skipped_count"] == 1
         assert sc["errors"] == []
 
-        after = get_drawings_properties(marks=[ga_mark]).structured_content["drawings"][0]
+        after = get_drawings_properties(marks=[spare_mark]).structured_content["drawings"][0]
         assert after["up_to_date_status"] == "DrawingIsUpToDate"
+
+    def test_update_refreshes_a_drawing_after_the_wall_changed(self, scratch_mark, mcp_test_drawings):
+        """Changing the wall and renumbering makes the drawing out of date, and `update_drawings` refreshes it."""
+        wall = next(iter(TeklaModel().get_objects_by_guid([mcp_test_drawings["undrawn_wall2_guid"]])))
+        wall.EndPoint = Point(wall.EndPoint.X + 100, wall.EndPoint.Y, wall.EndPoint.Z)
+        assert wall.Modify()
+        TeklaModel().commit_changes()
+        assert number_modified_objects().structured_content["status"] == "success"
+        before = get_drawings_properties(marks=[scratch_mark]).structured_content["drawings"][0]
+        assert before["up_to_date_status"] == "PartsWereModified"
+
+        sc = update_drawings(marks=[scratch_mark]).structured_content
+        assert sc["status"] == "success" and sc["modified_count"] == 1, sc
+        after = get_drawings_properties(marks=[scratch_mark]).structured_content["drawings"][0]
+        assert after["up_to_date_status"] != "PartsWereModified"
 
 
 class TestCheckDrawingCollisions:
@@ -1373,12 +1521,6 @@ class TestCheckDrawingCollisions:
         if handler.get_active_drawing() is not None:
             handler.close_active_drawing()
         yield
-
-    def test_no_drawings_selected(self):
-        """No marks and nothing selected raises an error."""
-        _skip_if_drawings_selected()
-        result = check_drawing_collisions()
-        assert result.structured_content["status"] == "error"
 
     def test_runs_on_one_drawing_and_response_has_required_fields(self, cu_mark):
         """Checking one drawing returns the expected report shape, then clean up any clouds drawn."""
@@ -1398,6 +1540,21 @@ class TestCheckDrawingCollisions:
             _delete_all_clouds()
             close_drawing(save=True)
 
+    def test_view_parked_on_another_view_is_found(self, scratch_mark):
+        """A section moved onto the front view is reported as a view overlap and clouded."""
+        open_drawing(mark=scratch_mark)
+        front = next(v for v in get_drawing_views().structured_content["views"] if v["view_type"] == "FrontView")
+        part = next(o["guid"] for o in get_view_objects(view_key=front["view_key"], limit=1000).structured_content["objects"] if o.get("is_main_part"))
+        section_key = create_section_view(view_key=front["view_key"], part_guid=part, cut="vertical").structured_content["section_view_key"]
+        section = next(v for v in get_drawing_views().structured_content["views"] if v["view_key"] == section_key)
+        move_view(view_key=section_key, dx=front["origin_x"] - section["origin_x"], dy=front["origin_y"] - section["origin_y"])
+        close_drawing(save=True)
+
+        sc = check_drawing_collisions(marks=[scratch_mark]).structured_content
+        assert sc["status"] == "success", sc
+        assert "cross_view_same_sheet_collision" in sc["issues_by_category"]
+        assert sc["clouds_drawn"] >= 1 and sc["cloud_failures"] == 0
+
 
 class TestCheckForUnattachedDimensions:
     """Tests for check_for_unattached_dimensions function."""
@@ -1409,12 +1566,6 @@ class TestCheckForUnattachedDimensions:
         if handler.get_active_drawing() is not None:
             handler.close_active_drawing()
         yield
-
-    def test_no_drawings_selected(self):
-        """No marks and nothing selected raises an error."""
-        _skip_if_drawings_selected()
-        result = check_for_unattached_dimensions()
-        assert result.structured_content["status"] == "error"
 
     def test_rejects_open_drawing(self, cu_mark):
         """An open drawing blocks the check - the export needs the Document Manager."""
@@ -1447,6 +1598,24 @@ class TestCheckForUnattachedDimensions:
             open_drawing(mark=cu_mark)
             _delete_all_clouds()
             close_drawing(save=True)
+
+    def test_floating_dimension_is_found_and_clouded(self, scratch_mark):
+        """A fresh drawing has no unattached dimension, and one added away from any part edge is found."""
+        baseline = check_for_unattached_dimensions(marks=[scratch_mark]).structured_content
+        assert baseline["status"] == "success" and baseline["total_unattached"] == 0, baseline
+
+        open_drawing(mark=scratch_mark)
+        view = next(v for v in TeklaDrawingHandler().get_drawing_views() if not v.is_sheet)
+        points = PointList()
+        points.Add(Point(123.4, 77.7, 0))
+        points.Add(Point(623.4, 77.7, 0))
+        assert StraightDimensionSetHandler().CreateDimensionSet(view.view, points, Vector(0, 1, 0), 150.0) is not None
+        close_drawing(save=True)
+
+        sc = check_for_unattached_dimensions(marks=[scratch_mark]).structured_content
+        assert sc["status"] == "success", sc
+        assert sc["total_unattached"] == 2 and sc["clouds_drawn"] == 2 and sc["cloud_failures"] == 0
+        assert {pt["view"] for pt in sc["per_drawing"][0]["unattached_points"]} == {view.view_key}
 
 
 class TestCheckForUnmarkedObjects:
@@ -1596,14 +1765,10 @@ _CREATED_DRAWINGS = {
 }
 
 
-def _element_drawing_type(assembly: Assembly) -> str | None:
-    """Return the drawing type `create_drawings` picks for a top-level assembly, or None for other assembly types."""
-    assembly_type = assembly.GetAssemblyType()
-    if assembly_type in (Assembly.AssemblyTypeEnum.PRECAST_ASSEMBLY, Assembly.AssemblyTypeEnum.IN_SITU_ASSEMBLY):
-        return "cast_unit"
-    if assembly_type in (Assembly.AssemblyTypeEnum.STEEL_ASSEMBLY, Assembly.AssemblyTypeEnum.TIMBER_ASSEMBLY):
-        return "assembly"
-    return None
+def _top_assembly(part: Part) -> Assembly:
+    """Return the top-level assembly of a part."""
+    assembly = part.GetAssembly()
+    return assembly.GetAssembly() or assembly
 
 
 def _drawn_objects(drawing_type: str) -> dict[int, list]:
@@ -1616,17 +1781,8 @@ def _drawn_objects(drawing_type: str) -> dict[int, list]:
     return drawn
 
 
-def _has_no_drawing(obj, drawn: dict[int, list]) -> bool:
-    """Return whether no object with the position of `obj` has a drawing in `drawn`."""
-    same_position = {obj.Identifier.ID} | {o.Identifier.ID for o in Operation.GetSimilarNumberedObjects(obj)}
-    return not same_position & drawn.keys()
-
-
 class TestCreateDrawings:
     """Tests for create_drawings against the live model. Drawings the tests create are deleted again."""
-
-    # Objects to look at when searching for one without a drawing, keeps big models fast
-    MAX_CANDIDATES = 5000
 
     @pytest.fixture(autouse=True)
     def ensure_no_open_drawing(self):
@@ -1649,49 +1805,22 @@ class TestCreateDrawings:
         return sc
 
     @pytest.fixture
-    def drawn_element(self):
-        """Return (guid, drawing type, existing marks, assembly) of a numbered top-level assembly that has an element drawing."""
-        model = TeklaModel()
-        for drawing_type in ("cast_unit", "assembly"):
-            for object_id, drawings in _drawn_objects(drawing_type).items():
-                obj = model.get_object_by_id(object_id)
-                if obj is not None and Operation.IsNumberingUpToDate(obj):
-                    return normalize_guid(obj.Identifier.GUID.ToString()), drawing_type, {d.Mark for d in drawings}, obj
-        pytest.skip("No numbered assembly or cast unit with a drawing in the model")
+    def drawn_element(self, mcp_test_drawings):
+        """Return (guid, drawing type, existing marks, assembly) of the new wall's cast unit, which has a drawing."""
+        assembly = _top_assembly(next(iter(TeklaModel().get_objects_by_guid(mcp_test_drawings["wall_guids"][:1]))))
+        return normalize_guid(assembly.Identifier.GUID.ToString()), "cast_unit", {mcp_test_drawings["cast_unit"]}, assembly
 
     @pytest.fixture
-    def undrawn_element(self):
-        """Return (guid, drawing type, object ID) of a numbered top-level assembly whose position has no element drawing."""
-        drawn = {drawing_type: _drawn_objects(drawing_type) for drawing_type in ("assembly", "cast_unit")}
-        objects = TeklaModel().model.GetModelObjectSelector().GetAllObjectsWithType(ModelObject.ModelObjectEnum.ASSEMBLY)
-        for _ in range(self.MAX_CANDIDATES):
-            if not objects.MoveNext():
-                break
-            assembly = objects.Current
-            if assembly.GetAssembly() is not None or not Operation.IsNumberingUpToDate(assembly):
-                continue
-            drawing_type = _element_drawing_type(assembly)
-            if drawing_type is not None and _has_no_drawing(assembly, drawn[drawing_type]):
-                return normalize_guid(assembly.Identifier.GUID.ToString()), drawing_type, assembly.Identifier.ID
-        pytest.skip(f"No numbered assembly or cast unit without a drawing among the first {self.MAX_CANDIDATES} assemblies")
+    def undrawn_element(self, mcp_test_drawings):
+        """Return (guid, drawing type, object ID) of the new wall that has no drawing."""
+        assembly = _top_assembly(next(iter(TeklaModel().get_objects_by_guid([mcp_test_drawings["undrawn_wall_guid"]]))))
+        return normalize_guid(assembly.Identifier.GUID.ToString()), "cast_unit", assembly.Identifier.ID
 
     @pytest.fixture
-    def undrawn_steel_part_in_cast_unit(self):
-        """Return (guid, part ID) of a numbered steel part in a concrete cast unit whose part position has no single-part drawing."""
-        drawn = _drawn_objects("single_part")
-        objects = TeklaModel().model.GetModelObjectSelector().GetAllObjects()
-        for _ in range(self.MAX_CANDIDATES):
-            if not objects.MoveNext():
-                break
-            part = objects.Current
-            if not isinstance(part, Part) or not Operation.IsNumberingUpToDate(part):
-                continue
-            assembly = part.GetAssembly()
-            top = assembly.GetAssembly() or assembly if assembly is not None else None
-            is_steel, material_type = part.GetReportProperty("MATERIAL_TYPE", str())
-            if top is not None and _element_drawing_type(top) == "cast_unit" and is_steel and material_type == "STEEL" and _has_no_drawing(part, drawn):
-                return normalize_guid(part.Identifier.GUID.ToString()), part.Identifier.ID
-        pytest.skip(f"No numbered steel part in a cast unit without a drawing among the first {self.MAX_CANDIDATES} objects")
+    def undrawn_steel_part_in_cast_unit(self, mcp_test_drawings):
+        """Return (guid, part ID) of the new steel part inside a cast unit, which has no single-part drawing."""
+        part = next(iter(TeklaModel().get_objects_by_guid([mcp_test_drawings["embed_guid"]])))
+        return normalize_guid(part.Identifier.GUID.ToString()), part.Identifier.ID
 
     def test_position_with_a_drawing_is_skipped(self, drawn_element):
         """An element that already has a drawing gets no second one."""
@@ -1739,10 +1868,7 @@ class TestCreateDrawings:
 
     def test_open_drawing_is_refused(self, drawn_element):
         """Tekla cannot insert a drawing while another is open, so the tool stops first."""
-        marks = get_drawings().structured_content.get("marks", [])
-        if not marks:
-            pytest.skip("No drawing in the model to open")
-        open_drawing(mark=marks[0])
+        open_drawing(mark=next(iter(drawn_element[2])))
         sc = create_drawings(guids=[drawn_element[0]]).structured_content
         assert sc["status"] == "error"
         assert "close_drawing" in sc["message"]
@@ -1755,26 +1881,9 @@ class TestCreateDrawings:
         assert "MCP_TEST_NO_SUCH_SETTINGS" in sc["message"]
         assert object_id not in _drawn_objects(drawing_type)
 
-    def test_too_many_new_drawings_are_refused(self, monkeypatch):
+    def test_too_many_new_drawings_are_refused(self, monkeypatch, mcp_test_drawings):
         """A batch over the cap creates nothing, so a client timeout cannot hide created drawings."""
-        drawn = {drawing_type: _drawn_objects(drawing_type) for drawing_type in ("assembly", "cast_unit")}
-        guids: list[str] = []
-        covered: set[int] = set()
-        objects = TeklaModel().model.GetModelObjectSelector().GetAllObjectsWithType(ModelObject.ModelObjectEnum.ASSEMBLY)
-        for _ in range(self.MAX_CANDIDATES):
-            if len(guids) == 2 or not objects.MoveNext():
-                break
-            assembly = objects.Current
-            drawing_type = _element_drawing_type(assembly)
-            if assembly.GetAssembly() is not None or drawing_type is None or not Operation.IsNumberingUpToDate(assembly):
-                continue
-            # Twins share one drawing, so take only one object per position
-            same_position = {assembly.Identifier.ID} | {o.Identifier.ID for o in Operation.GetSimilarNumberedObjects(assembly)}
-            if not same_position & covered and _has_no_drawing(assembly, drawn[drawing_type]):
-                covered |= same_position
-                guids.append(normalize_guid(assembly.Identifier.GUID.ToString()))
-        if len(guids) < 2:
-            pytest.skip("Fewer than two numbered positions without a drawing in the model")
+        guids = [mcp_test_drawings["undrawn_wall_guid"], mcp_test_drawings["undrawn_wall2_guid"]]
         # The package exports a provider named like the module, so take the module itself
         monkeypatch.setattr(sys.modules["tekla_mcp_server.providers.drawings_provider"], "get_max_new_drawings", lambda: 1)
         before = {(type(d.drawing).__name__, d.mark) for d in TeklaDrawingHandler().get_all_drawings()}

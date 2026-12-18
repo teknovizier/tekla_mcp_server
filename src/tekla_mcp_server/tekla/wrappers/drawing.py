@@ -214,6 +214,15 @@ class TeklaDrawing:
         """
         return self.drawing.CommitChanges()
 
+    def delete(self) -> bool:
+        """
+        Deletes the drawing from the model database.
+
+        Returns:
+            True on success
+        """
+        return self.drawing.Delete()
+
     def get_user_property(self, property_name: str, property_type: type) -> str | int | float:
         """
         Retrieves a user property of the drawing.

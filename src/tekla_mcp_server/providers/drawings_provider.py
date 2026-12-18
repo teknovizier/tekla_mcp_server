@@ -691,6 +691,59 @@ def update_drawings(
     return ToolResult(structured_content=flag_empty_scope(result, marks, "No drawing marks given, nothing updated"))
 
 
+@drawings_provider.tool(tags={"drawings"}, annotations={"readOnlyHint": False, "destructiveHint": True})
+@mcp_handler(scope="tool")
+def delete_drawings(
+    marks: Annotated[list[str], Field(description="Marks of the drawings to delete, at least one. The Document Manager selection is never used", min_length=1)],
+) -> ToolResult:
+    """
+    Delete whole drawings by their marks.
+
+    There is no preview and no undo. The model objects the drawings were made for are not touched.
+    Nothing is deleted if any mark has no drawing, belongs to the active drawing or is issued.
+    """
+    if not marks:
+        raise ValueError("No drawing marks given. Pass the marks of the drawings to delete")
+    handler = TeklaDrawingHandler()
+    target_drawings = handler.get_drawings_by_marks(marks)
+
+    # An issued drawing carries its issue history, so it has to be unissued on purpose first
+    issued = [d.mark for d in target_drawings if d.is_issued]
+    if issued:
+        raise ValueError(f"Drawing(s) {issued} are issued. Unissue them with `set_drawings_issue_state` before deleting.")
+
+    # A drawing that is open cannot be deleted, so ask for it to be closed instead of closing it silently
+    active = handler.get_active_drawing()
+    if active is not None and active.mark in {d.mark for d in target_drawings}:
+        raise RuntimeError(f"Drawing '{active.mark}' is open. Close it with `close_drawing` before deleting it.")
+
+    deleted: list[str] = []
+    errors: list[dict[str, Any]] = []
+    for drawing in target_drawings:
+        mark = drawing.mark
+        try:
+            if drawing.delete():
+                deleted.append(mark)
+            else:
+                errors.append({"mark": mark, "error": "Delete returned False - the drawing may be locked"})
+        except Exception as e:
+            logger.exception("Failed to delete drawing %s", mark)
+            errors.append({"mark": mark, "error": str(e)})
+
+    if deleted and errors:
+        status = "partial"
+        message = f"Deleted {len(deleted)} drawing(s) with some errors"
+    elif deleted:
+        status = "success"
+        message = f"Deleted {len(deleted)} drawing(s)"
+    else:
+        status = "error"
+        message = f"Failed to delete {len(errors)} drawing(s)"
+
+    logger.info("Delete drawings result: %s - %s", status, message)
+    return ToolResult(structured_content={"status": status, "message": message, "deleted_marks": deleted, "errors": errors})
+
+
 # Drawing class, settings file extension and the property that names the drawing model object, per drawing type
 _DRAWING_TYPES: dict[str, tuple[type, str, str]] = {
     "assembly": (AssemblyDrawing, ".ad", "AssemblyIdentifier"),
