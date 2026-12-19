@@ -6,6 +6,7 @@ open/close drawing, view listing, move, scale, and delete operations.
 """
 
 import os
+import shutil
 import sys
 import tempfile
 from pathlib import Path
@@ -14,8 +15,10 @@ import pytest
 from unittest.mock import patch
 
 from tekla_mcp_server.config import get_export_output_dir
-from tekla_mcp_server.models import ViewAttributes
+from tekla_mcp_server.models import MarkGroup, ViewAttributes
 from tekla_mcp_server.providers.drawings_provider import (
+    _find_mark_properties_file,
+    add_marks,
     align_section_views,
     check_for_unattached_dimensions,
     check_drawing_collisions,
@@ -1779,6 +1782,92 @@ def _drawn_objects(drawing_type: str) -> dict[int, list]:
         if isinstance(drawing.drawing, drawing_class):
             drawn.setdefault(getattr(drawing.drawing, identifier_property).ID, []).append(drawing.drawing)
     return drawn
+
+
+def _count_marks() -> int:
+    """
+    Count the marks and associative notes in the non-sheet views of the active drawing.
+    """
+    return sum(len(view.get_all_objects([Mark]) or []) for view in TeklaDrawingHandler().get_drawing_views() if not view.is_sheet)
+
+
+class TestAddMarks:
+    """Tests for add_marks on a new cast unit drawing of an MCP_TEST_ wall with mesh bars. The drawing is deleted afterwards."""
+
+    @pytest.fixture(autouse=True)
+    def ensure_no_open_drawing(self):
+        """Close any open drawing before and after each test."""
+        handler = TeklaDrawingHandler()
+        if handler.get_active_drawing() is not None:
+            handler.close_active_drawing()
+        yield
+        if handler.get_active_drawing() is not None:
+            handler.close_active_drawing(save=False)
+
+    def test_no_open_drawing(self):
+        """Marking when no drawing is open raises an error."""
+        assert add_marks(groups=[MarkGroup(all=True)]).structured_content["status"] == "error"
+
+    def test_empty_view_keys_and_unknown_note_views_change_nothing(self, scratch_mark):
+        """An empty view list marks nothing, a note view outside the marked views is an error."""
+        open_drawing(mark=scratch_mark)
+        before = _count_marks()
+        sc = add_marks(groups=[MarkGroup(all=True)], view_keys=[]).structured_content
+        assert sc["status"] == "warning"
+        assert sc["message"] == "No views given, nothing marked"
+        key = next(v["view_key"] for v in get_drawing_views().structured_content["views"] if not v["is_sheet"])
+        sc = add_marks(groups=[MarkGroup(all=True)], view_keys=[], add_notes_if_no_marks=[key]).structured_content
+        assert sc["status"] == "error"
+        assert _count_marks() == before
+
+    @pytest.fixture
+    def mark_file(self):
+        """A mark properties file of the model, copied from Tekla's 'standard' part mark file, removed afterwards."""
+        source = _find_mark_properties_file("standard", "part")
+        if source is None:
+            pytest.skip("Tekla's 'standard' part mark file was not found")
+        target = Path(TeklaModel().model_path) / "attributes" / "MCP_TEST_MARK.pm"
+        shutil.copyfile(source, target)
+        yield target.stem
+        target.unlink(missing_ok=True)
+
+    def test_marks_every_object_once_with_a_file_and_a_rerun_adds_nothing(self, scratch_mark, mark_file):
+        """Every unmarked object gets a mark with the file, or its view is reported as having no part marks."""
+        open_drawing(mark=scratch_mark)
+        sc = add_marks(groups=[MarkGroup(all=True, mark_properties=mark_file)]).structured_content
+        assert sc["status"] in ("success", "partial", "warning"), sc
+        assert sc["failed"] == [] and sc["added_as_notes"] == []
+        assert sc["added_with_default_properties"] == [], "the file did not load onto every mark"
+        skipped = {entry["view_key"] for entry in sc["skipped_views"]}
+        marked_views = [key for key in sc["view_keys"] if key not in skipped]
+        assert sc["added_count"] or skipped
+        # Whatever is still unmarked sits in a view without part marks
+        unmarked = check_for_unmarked_objects(limit=1000).structured_content["unmarked"]
+        assert {entry["view_key"] for entry in unmarked} <= skipped
+        # No temporary copy of the file is left behind
+        assert not list((Path(TeklaModel().model_path) / "attributes").glob("mcp_*.note"))
+
+        if not marked_views:
+            pytest.skip("No view of the new drawing has part marks, the rerun has nothing to check")
+        before = _count_marks()
+        again = add_marks(groups=[MarkGroup(all=True, mark_properties=mark_file)], view_keys=marked_views).structured_content
+        assert again["status"] == "warning"
+        assert again["added_count"] == again["failed_count"] == 0
+        assert again["skipped_already_marked_count"] > 0
+        assert _count_marks() == before
+
+    def test_notes_only_in_the_views_asked_for(self, scratch_mark, mark_file):
+        """A view listed in `add_notes_if_no_marks` gets notes only if it has no part marks, showing the group's file."""
+        open_drawing(mark=scratch_mark)
+        keys = [v["view_key"] for v in get_drawing_views().structured_content["views"] if not v["is_sheet"]]
+        sc = add_marks(groups=[MarkGroup(all=True, mark_properties=mark_file)], add_notes_if_no_marks=keys).structured_content
+        assert sc["skipped_views"] == []
+        assert sc["failed"] == []
+        assert sc["added_empty"] == [] and sc["added_with_default_properties"] == [], "the file did not load onto every mark or note"
+        notes = {entry["view_key"] for entry in sc["added_as_notes"]}
+        assert not notes & set(sc.get("add_notes_ignored_views", []))
+        # Every object ends up with a mark or a note
+        assert check_for_unmarked_objects(limit=1000).structured_content["unmarked"] == []
 
 
 class TestCreateDrawings:

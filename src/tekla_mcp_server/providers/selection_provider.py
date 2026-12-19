@@ -10,97 +10,23 @@ from typing import Annotated, Literal
 
 from fastmcp.server.providers import LocalProvider
 from fastmcp.tools import ToolResult
-from pydantic import Field, TypeAdapter
+from pydantic import Field
 
-from tekla_mcp_server.config import get_config
 from tekla_mcp_server.filter_fields import FILTER_FILE_EXTENSIONS, normalize_filter_name
 from tekla_mcp_server.init import logger
-from tekla_mcp_server.models import FilterCondition, FilterGroup, FilterNode, SelectionMode, element_type_name
+from tekla_mcp_server.models import FilterCondition, FilterGroup, SelectionMode
 from tekla_mcp_server.utils import mcp_handler
 from tekla_mcp_server.tekla.wrappers.model import TeklaModel
 from tekla_mcp_server.tekla.wrappers.model_object import TeklaModelObject, wrap_model_objects
-from tekla_mcp_server.tekla.filter_builder import build_filter_expression
+from tekla_mcp_server.tekla.filter_builder import FILTER_ADAPTER, build_filter_expression, prepare_filter_tree
 from tekla_mcp_server.tekla.loader import ArrayList, Filter, FilterExpressionFileType
 from tekla_mcp_server.tekla.utils import refresh_attribute_files
 
 
 selection_provider = LocalProvider()
 
-# Element type material group whose classes are rebar classes, not part classes
-REINFORCEMENT_MATERIAL = "MATERIAL_REINFORCEMENT"
-
 # Prefix of the file `create_filter` writes before moving it into place
 TEMPORARY_FILTER_PREFIX = "~mcp_tmp_"
-
-_FILTER_ADAPTER: TypeAdapter[FilterNode] = TypeAdapter(FilterNode)
-
-
-def _resolve_element_type_classes(element_type: str) -> list[int]:
-    """
-    Resolve an element type to its Tekla class numbers from `element_types.json`.
-
-    Args:
-        element_type: Name or key from `tekla://element_types`, e.g. 'Wall' or 'CONCRETE_WALL', in any case
-
-    Returns:
-        Tekla class numbers of the element type, empty when none is configured
-
-    Raises:
-        ValueError: If `element_type` is not a configured element type
-    """
-    text = element_type.strip()
-    wanted = text.upper().replace(" ", "_")
-    # Reinforcement classes are rebar classes that reuse part class numbers, e.g. 13 is a mesh and a concrete column
-    part_types = {material: types for material, types in get_config().element_types.items() if material != REINFORCEMENT_MATERIAL}
-    for material, material_types in get_config().element_types.items():
-        for type_key, config in material_types.items():
-            if wanted in (type_key.upper(), element_type_name(type_key).upper().replace(" ", "_")):
-                if material == REINFORCEMENT_MATERIAL:
-                    raise ValueError(f"'{text}' is a reinforcement type, not a part type. Use 'rebar.class' with object type 'rebar' instead.")
-                logger.debug("Element type '%s' is '%s' with classes %s", text, type_key, config.get("tekla_classes", []))
-                return list(config.get("tekla_classes", []))
-    names = [element_type_name(type_key) for material_types in part_types.values() for type_key in material_types]
-    raise ValueError(f"Invalid element_type '{text}'. Must be one of: {names}")
-
-
-def _expand_element_type(condition: FilterCondition) -> FilterCondition:
-    """
-    Replace a `part.element_type` condition with one condition on its class numbers.
-
-    Args:
-        condition: Condition on 'part.element_type' with 'Is Equal' or 'Is Not Equal', one type or a list
-
-    Returns:
-        'part.class' condition with the same operator and the classes of all the types as a list
-
-    Raises:
-        ValueError: If an element type is unknown or has no configured classes
-    """
-    classes: list[str | int | float] = []
-    for element_type in condition.values:
-        type_classes = _resolve_element_type_classes(str(element_type))
-        if not type_classes:
-            raise ValueError(f"Element type '{element_type}' has no Tekla classes configured.")
-        classes.extend(type_classes)
-    return FilterCondition(field="part.class", op=condition.op, value=list(dict.fromkeys(classes)))
-
-
-def _prepare_tree(node: FilterNode) -> FilterNode:
-    """
-    Expand element type conditions in a tree.
-
-    Args:
-        node: Validated filter group or condition
-
-    Returns:
-        A new tree ready for `build_filter_expression`
-    """
-    if isinstance(node, FilterGroup):
-        items = [_prepare_tree(item) for item in node.items]
-        return FilterGroup(any=items) if node.is_any else FilterGroup(all=items)
-    if node.field == "part.element_type":
-        return _expand_element_type(node)
-    return node
 
 
 @selection_provider.tool(tags={"selection"}, annotations={"readOnlyHint": True, "destructiveHint": False})
@@ -166,8 +92,8 @@ def select_elements_by_filter(
         {"field": "bolt.size", "op": "Is Equal", "value": 16}
     ]}}
     """
-    tree = _FILTER_ADAPTER.validate_python(filter)
-    expression = build_filter_expression(_prepare_tree(tree), object_types)
+    tree = FILTER_ADAPTER.validate_python(filter)
+    expression = build_filter_expression(prepare_filter_tree(tree), object_types)
 
     model = TeklaModel()
     objects_to_select = model.get_objects_by_filter(expression)
@@ -207,8 +133,8 @@ def create_filter(
     """
     # Check the whole request before touching any file
     stem = normalize_filter_name(filter_name, filter_type)
-    tree = _FILTER_ADAPTER.validate_python(filter)
-    expression = build_filter_expression(_prepare_tree(tree), object_types)
+    tree = FILTER_ADAPTER.validate_python(filter)
+    expression = build_filter_expression(prepare_filter_tree(tree), object_types)
 
     model = TeklaModel()
     attributes = Path(model.model_path) / "attributes"

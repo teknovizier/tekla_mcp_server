@@ -21,6 +21,7 @@ if os.getenv("CI") == "true":
 from tekla_mcp_server.models import FilterCondition, FilterGroup, SelectionMode
 
 sp = importlib.import_module("tekla_mcp_server.providers.selection_provider")
+fb = importlib.import_module("tekla_mcp_server.tekla.filter_builder")
 
 
 def _condition(**data) -> FilterCondition:
@@ -31,28 +32,28 @@ def _condition(**data) -> FilterCondition:
 class TestExpandElementType:
     @pytest.fixture
     def wall_classes(self, monkeypatch):
-        monkeypatch.setattr(sp, "_resolve_element_type_classes", lambda element_type: [1, 8, 1])
+        monkeypatch.setattr(fb, "resolve_element_type_classes", lambda element_type: [1, 8, 1])
 
     def test_is_equal_becomes_one_class_list(self, wall_classes):
-        condition = sp._expand_element_type(_condition(field="part.element_type", op="Is Equal", value="Wall"))
+        condition = fb.expand_element_type(_condition(field="part.element_type", op="Is Equal", value="Wall"))
         assert (condition.field, condition.op, condition.value) == ("part.class", "Is Equal", [1, 8])
 
     def test_is_not_equal_keeps_its_operator(self, wall_classes):
-        assert sp._expand_element_type(_condition(field="part.element_type", op="Is Not Equal", value="Wall")).op == "Is Not Equal"
+        assert fb.expand_element_type(_condition(field="part.element_type", op="Is Not Equal", value="Wall")).op == "Is Not Equal"
 
     def test_type_list_merges_classes(self, monkeypatch):
-        monkeypatch.setattr(sp, "_resolve_element_type_classes", lambda element_type: {"Wall": [1], "Sandwich Wall": [8, 52, 1]}[element_type])
-        condition = sp._expand_element_type(_condition(field="part.element_type", op="Is Equal", value=["Wall", "Sandwich Wall"]))
+        monkeypatch.setattr(fb, "resolve_element_type_classes", lambda element_type: {"Wall": [1], "Sandwich Wall": [8, 52, 1]}[element_type])
+        condition = fb.expand_element_type(_condition(field="part.element_type", op="Is Equal", value=["Wall", "Sandwich Wall"]))
         assert condition.value == [1, 8, 52]
 
     def test_type_without_classes_raises(self, monkeypatch):
-        monkeypatch.setattr(sp, "_resolve_element_type_classes", lambda element_type: [])
+        monkeypatch.setattr(fb, "resolve_element_type_classes", lambda element_type: [])
         with pytest.raises(ValueError, match="no Tekla classes configured"):
-            sp._expand_element_type(_condition(field="part.element_type", op="Is Equal", value="Wall"))
+            fb.expand_element_type(_condition(field="part.element_type", op="Is Equal", value="Wall"))
 
     def test_unknown_type_raises(self):
         with pytest.raises(ValueError, match="Invalid element_type"):
-            sp._expand_element_type(_condition(field="part.element_type", op="Is Equal", value="NotAType"))
+            fb.expand_element_type(_condition(field="part.element_type", op="Is Equal", value="NotAType"))
 
 
 class TestResolveElementTypeClasses:
@@ -62,28 +63,28 @@ class TestResolveElementTypeClasses:
             "MATERIAL_CONCRETE": {"CONCRETE_WALL": {"tekla_classes": [1]}, "CONCRETE_SANDWICH_WALL": {"tekla_classes": [8, 52]}},
             "MATERIAL_REINFORCEMENT": {"MESH": {"tekla_classes": [13]}},
         }
-        monkeypatch.setattr(sp, "get_config", lambda: SimpleNamespace(element_types=element_types))
+        monkeypatch.setattr(fb, "get_config", lambda: SimpleNamespace(element_types=element_types))
 
     @pytest.mark.parametrize("element_type", ["Mesh", "MESH"])
     def test_reinforcement_type_is_rejected(self, config, element_type):
         with pytest.raises(ValueError, match="reinforcement type, not a part type. Use 'rebar.class'"):
-            sp._resolve_element_type_classes(element_type)
+            fb.resolve_element_type_classes(element_type)
 
     def test_unknown_type_does_not_list_reinforcement_types(self, config):
         with pytest.raises(ValueError) as exc_info:
-            sp._resolve_element_type_classes("FakeWall")
+            fb.resolve_element_type_classes("FakeWall")
         assert "Mesh" not in str(exc_info.value)
 
     @pytest.mark.parametrize("element_type", ["Sandwich Wall", "sandwich wall", "SANDWICH WALL", "CONCRETE_SANDWICH_WALL", "concrete_sandwich_wall", " Concrete Sandwich Wall "])
     def test_name_and_key_spellings(self, config, element_type):
-        assert sp._resolve_element_type_classes(element_type) == [8, 52]
+        assert fb.resolve_element_type_classes(element_type) == [8, 52]
 
     def test_wall_is_not_a_sandwich_wall(self, config):
-        assert sp._resolve_element_type_classes("CONCRETE_WALL") == [1]
+        assert fb.resolve_element_type_classes("CONCRETE_WALL") == [1]
 
     def test_unknown_type_lists_the_valid_names(self, config):
         with pytest.raises(ValueError, match="Must be one of: \\['Wall', 'Sandwich Wall'"):
-            sp._resolve_element_type_classes("FakeWall")
+            fb.resolve_element_type_classes("FakeWall")
 
 
 class FakeFilter:
@@ -201,9 +202,9 @@ class TestCreateFilter:
 
 class TestPrepareTree:
     def test_element_type_is_expanded_in_nested_groups(self, monkeypatch):
-        monkeypatch.setattr(sp, "_resolve_element_type_classes", lambda element_type: [1])
+        monkeypatch.setattr(fb, "resolve_element_type_classes", lambda element_type: [1])
         tree = FilterGroup.model_validate({"any": [{"all": [{"field": "part.element_type", "op": "Is Equal", "value": "Wall"}]}, {"attribute": "comment", "op": "Is Equal", "value": "x"}]})
-        prepared = sp._prepare_tree(tree)
+        prepared = fb.prepare_filter_tree(tree)
         assert prepared.is_any
         expanded_group, attribute = prepared.items
         assert (expanded_group.items[0].field, expanded_group.items[0].value) == ("part.class", [1])
@@ -214,7 +215,7 @@ class TestPrepareTree:
 
     def test_plain_condition_is_kept(self):
         condition = _condition(field="part.name", op="Is Equal", value="A")
-        assert sp._prepare_tree(condition) is condition
+        assert fb.prepare_filter_tree(condition) is condition
 
 
 class TestSelectRelatedElementsDeduplicates:

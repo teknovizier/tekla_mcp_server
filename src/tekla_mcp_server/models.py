@@ -639,6 +639,43 @@ FilterGroup.model_rebuild()
 FilterNode: TypeAlias = FilterGroup | FilterCondition
 
 
+class MarkGroup(BaseModel):
+    """
+    A group of drawing objects to mark with one mark properties file or the view's mark settings.
+
+    Give exactly one of `guids`, `filter`, `filter_name` or `all`. With `all` the group takes
+    every object that the earlier groups did not claim, so it can only be the last group.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    guids: list[str] | None = Field(default=None, description="GUIDs of the objects. Empty names none")
+    filter: FilterNode | None = Field(default=None, description="Filter tree, as for `select_elements_by_filter`")
+    object_types: list[str] = Field(default_factory=lambda: ["part"], description="Object types for `filter`, e.g. ['rebar']")
+    filter_name: str | None = Field(default=None, description="Saved selection filter name")
+    all: bool = Field(default=False, description="Take every object not claimed by earlier groups. Last group only")
+    mark_properties: str | None = Field(
+        default=None,
+        description="Mark properties file name, e.g. 'WALL_MARK'. Omit for the view's mark settings",
+    )
+
+    @field_validator("mark_properties", mode="before")
+    @classmethod
+    def empty_means_view_settings(cls, v: Any) -> Any:
+        """
+        Treat an empty or blank file name as no file, so the view's mark settings are kept.
+
+        Args:
+            v: Raw value
+
+        Returns:
+            The stripped name, or None when it is empty
+        """
+        if isinstance(v, str):
+            return v.strip() or None
+        return v
+
+
 def simplify_filter_tree(node: FilterNode) -> FilterNode:
     """
     Flatten a filter tree without changing what it matches.

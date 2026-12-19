@@ -5,7 +5,9 @@ Uses LocalProvider for modular organization and callable decorator pattern.
 """
 
 import math
+import re
 import time
+import uuid
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -18,6 +20,7 @@ from fastmcp.tools import ToolResult
 from pydantic import Field
 
 from tekla_mcp_server.config import (
+    get_advanced_option_directories,
     get_config_dir,
     get_default_export_settings,
     get_default_print_settings,
@@ -34,6 +37,9 @@ from tekla_mcp_server.models import (
     DrawingExportFormat,
     DrawingExportVersion,
     DrawingType,
+    FilterCondition,
+    FilterGroup,
+    MarkGroup,
     StringFilterOption,
     ViewAttributes,
 )
@@ -46,7 +52,7 @@ from tekla_mcp_server.drawing_export import (
     patch_pdf_print_options_xml,
     pdf_print_options_outputs_single_file,
 )
-from tekla_mcp_server.tekla.filter_builder import to_filter_option
+from tekla_mcp_server.tekla.filter_builder import FILTER_ADAPTER, build_filter_expression, prepare_filter_tree, to_filter_option
 from tekla_mcp_server.tekla.utils import (
     WorkPlaneScope,
     ensure_macro_installed,
@@ -55,6 +61,7 @@ from tekla_mcp_server.tekla.utils import (
     get_oriented_box,
     get_solid_vertices,
     require_attribute_file,
+    require_selection_filter,
     wait_for_macro,
 )
 from tekla_mcp_server.providers.operations_provider import run_macro
@@ -115,6 +122,7 @@ from tekla_mcp_server.tekla.loader import (
     DrawingConnection,
     DrawingModelObject,
     LevelMark,
+    Mark,
     ModelObject,
     Operation,
     Part,
@@ -292,6 +300,8 @@ class _ResolvedViewItem:
     model_obj: ModelObject
     guid: str
     assembly: TeklaAssembly | None = None
+    # Drawing-side object in the view, the anchor a new mark is attached to
+    drawing_obj: Any = None
 
 
 def _resolve_view_model_objects(view: TeklaDrawingView, model: TeklaModel, promote_embedded_details: bool = True) -> tuple[list[_ResolvedViewItem], int, int]:
@@ -369,13 +379,14 @@ def _resolve_view_model_objects(view: TeklaDrawingView, model: TeklaModel, promo
                                     model_obj=model_obj,
                                     guid=parent_assembly.Identifier.GUID.ToString(),
                                     assembly=wrapped_assembly,
+                                    drawing_obj=drawing_obj,
                                 )
                             )
                             continue
                     except Exception as e:
                         logger.debug("is_embedded_detail() failed for assembly id %s: %s", parent_assembly.Identifier.ID, e)
 
-        resolved.append(_ResolvedViewItem(model_obj=model_obj, guid=model_obj.Identifier.GUID.ToString()))
+        resolved.append(_ResolvedViewItem(model_obj=model_obj, guid=model_obj.Identifier.GUID.ToString(), drawing_obj=drawing_obj))
 
     return resolved, total_count, unresolved_count
 
@@ -1655,6 +1666,39 @@ def _classify_unmarked_category(model_obj: ModelObject) -> str | None:
     return None
 
 
+def _collect_marked_units(view: TeklaDrawingView, model: TeklaModel, member_to_unit: dict[str, str]) -> set[str]:
+    """
+    Collect the GUIDs of the units that a mark in the view points at.
+
+    Args:
+        view: Drawing view
+        model: Tekla model
+        member_to_unit: Embedded-detail member part GUID -> owning assembly GUID, so a mark
+            on any one member counts for the whole assembly
+
+    Returns:
+        GUIDs of the marked units
+
+    Raises:
+        RuntimeError: If the view's marks cannot be enumerated.
+    """
+    mark_objects = view.get_all_objects(list(CATEGORY_TYPES["marks"]))
+    if mark_objects is None:
+        raise RuntimeError(f"Failed to enumerate marks in view '{view.view_key}'. The view state may be corrupted or the connection lost.")
+
+    marked_units: set[str] = set()
+    for obj in mark_objects:
+        if categorize_drawing_object(obj) != "marks":
+            continue
+        annotation = extract_annotation_content(obj, "marks", model)
+        target_guid = annotation.get("target_guid")
+        # A mark with no content shows nothing, so it does not count as marking the unit
+        if target_guid is None or annotation.get("content") is None:
+            continue
+        marked_units.add(member_to_unit.get(target_guid, target_guid))
+    return marked_units
+
+
 def _find_unmarked_in_view(view: TeklaDrawingView, model: TeklaModel, wanted_categories: set[str]) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int]:
     """
     Diff one view's model objects against its marks, scoped to `wanted_categories`.
@@ -1724,19 +1768,7 @@ def _find_unmarked_in_view(view: TeklaDrawingView, model: TeklaModel, wanted_cat
             logger.debug("Failed to describe object %s in view '%s': %s", item.guid, view.view_key, e)
         units[item.guid] = unit
 
-    mark_objects = view.get_all_objects(list(CATEGORY_TYPES["marks"]))
-    if mark_objects is None:
-        raise RuntimeError(f"Failed to enumerate marks in view '{view.view_key}'. The view state may be corrupted or the connection lost.")
-
-    marked_units: set[str] = set()
-    for obj in mark_objects:
-        if categorize_drawing_object(obj) != "marks":
-            continue
-        annotation = extract_annotation_content(obj, "marks", model)
-        target_guid = annotation.get("target_guid")
-        if target_guid is None:
-            continue
-        marked_units.add(member_to_unit.get(target_guid, target_guid))
+    marked_units = _collect_marked_units(view, model, member_to_unit)
 
     all_units = list(units.values())
     unmarked = [unit for unit in all_units if unit["guid"] not in marked_units]
@@ -1754,6 +1786,8 @@ def check_for_unmarked_objects(
 ) -> ToolResult:
     """
     Find parts, reinforcement and bolts with no mark pointing at them.
+
+    A mark that shows nothing, for example one made with empty view mark settings, does not count as a mark.
     """
     handler = TeklaDrawingHandler()
     handler.require_active_drawing()
@@ -1799,6 +1833,604 @@ def check_for_unmarked_objects(
     else:
         flag_empty_scope(result, categories, "No categories given, nothing checked")
     return ToolResult(structured_content=result)
+
+
+CREATE_MARKS_MACRO = "TeklaMCPCreateMarks.cs"
+
+
+@dataclass
+class _MarkTarget:
+    """
+    A part, reinforcement or bolt unit in a view that a mark can be added to.
+
+    `guids` holds every GUID a selector may name for the unit: its own, plus
+    the member parts when it is an embedded detail. `drawing_objs` are the
+    drawing objects to select for marking, for an embedded detail only those of
+    its main part, so that the detail gets one mark and not one per member part.
+    """
+
+    guid: str
+    element_type: str
+    drawing_obj: Any
+    guids: set[str] = field(default_factory=set)
+    drawing_objs: list[Any] = field(default_factory=list)
+
+
+def _find_mark_targets(view: TeklaDrawingView, model: TeklaModel) -> tuple[list[_MarkTarget], dict[str, str], int]:
+    """
+    List the units in a view that a mark can be attached to.
+
+    Args:
+        view: Drawing view
+        model: Tekla model
+
+    Returns:
+        Tuple of (targets, member part GUID -> owning embedded-detail assembly GUID, count of
+        view objects that could not be resolved to a model object).
+
+    Raises:
+        RuntimeError: If the view's model objects cannot be enumerated.
+    """
+    resolved, _, unresolved_count = _resolve_view_model_objects(view, model)
+
+    targets: dict[str, _MarkTarget] = {}
+    member_to_unit: dict[str, str] = {}
+    main_objs: dict[str, list[Any]] = {}
+    main_guids: dict[str, str | None] = {}
+    for item in resolved:
+        member_guid = item.model_obj.Identifier.GUID.ToString()
+        if item.assembly is not None:
+            member_to_unit[member_guid] = item.guid
+            if item.guid not in main_guids:
+                try:
+                    main_guids[item.guid] = item.assembly.main_part.guid
+                except ValueError:
+                    main_guids[item.guid] = None
+            if member_guid == main_guids[item.guid] and item.drawing_obj is not None:
+                main_objs.setdefault(item.guid, []).append(item.drawing_obj)
+        target = targets.get(item.guid)
+        if target is not None:
+            # The same object can have several drawing objects, the first one is the anchor
+            target.guids.add(member_guid)
+            if item.drawing_obj is not None:
+                target.drawing_objs.append(item.drawing_obj)
+            continue
+        if item.drawing_obj is None or (item.assembly is None and _classify_unmarked_category(item.model_obj) is None):
+            continue
+        element_type = "EmbeddedDetail" if item.assembly is not None else type(item.model_obj).__name__
+        targets[item.guid] = _MarkTarget(guid=item.guid, element_type=element_type, drawing_obj=item.drawing_obj, guids={item.guid, member_guid}, drawing_objs=[item.drawing_obj])
+    # An embedded detail is marked on its main part. Without the main part in the view all members are used
+    for guid, objs in main_objs.items():
+        if guid in targets:
+            targets[guid].drawing_objs = objs
+    return list(targets.values()), member_to_unit, unresolved_count
+
+
+def _resolve_group_selectors(groups: list[MarkGroup]) -> list[set[str] | None]:
+    """
+    Turn the groups of `add_marks` into the GUID sets they name.
+
+    Args:
+        groups: Mark groups
+
+    Returns:
+        One entry per group, the GUIDs it names or None for an `all` group.
+
+    Raises:
+        ValueError: If a group has no selector and is not `all`, mixes `all` with a selector,
+            or an `all` group is not the last one.
+    """
+    wanted: list[set[str] | None] = []
+    for index, group in enumerate(groups):
+        has_selector = group.guids is not None or group.filter is not None or group.filter_name is not None
+        if group.all:
+            if has_selector:
+                raise ValueError(f"Group {index} gives `all` together with a selector")
+            if index != len(groups) - 1:
+                raise ValueError("Only the last group can have `all`")
+            wanted.append(None)
+        elif not has_selector:
+            raise ValueError(f"Group {index} names no objects. Give `guids`, `filter` or `filter_name`, or `all` to take the rest")
+        else:
+            wanted.append(_resolve_selected_guids(group.guids, group.filter, group.object_types, group.filter_name))
+    return wanted
+
+
+def _resolve_selected_guids(
+    guids: list[str] | None,
+    tree: FilterGroup | FilterCondition | None,
+    object_types: list[str],
+    filter_name: str | None,
+) -> set[str]:
+    """
+    Turn the selector of `add_marks` into the set of model object GUIDs it names.
+
+    Args:
+        guids: Explicit GUIDs, None when not given. An empty list names nothing
+        tree: Filter tree
+        object_types: Object types the filter tree is evaluated for
+        filter_name: Saved Tekla selection filter name
+
+    Returns:
+        GUIDs of the selected objects. A filter is evaluated model-wide, so the set can
+        hold objects that are not in any view.
+
+    Raises:
+        ValueError: If not exactly one selector is given, or the filter is invalid.
+    """
+    if sum([guids is not None, tree is not None, filter_name is not None]) != 1:
+        raise ValueError("Give exactly one of `guids`, `filter` or `filter_name`")
+    if guids is not None:
+        return {normalize_guid(guid) for guid in guids}
+
+    model = TeklaModel()
+    if tree is not None:
+        expression = build_filter_expression(prepare_filter_tree(FILTER_ADAPTER.validate_python(tree)), object_types)
+        matches = model.get_objects_by_filter(expression)
+    else:
+        assert filter_name is not None
+        require_selection_filter(filter_name)
+        matches = model.get_objects_by_filter(filter_name)
+
+    selected: set[str] = set()
+    while matches.MoveNext():
+        selected.add(matches.Current.Identifier.GUID.ToString())
+    return selected
+
+
+def _create_marks(handler: TeklaDrawingHandler, model_path: str, drawing_objs: list[Any]) -> None:
+    """
+    Add real marks with Tekla's own "add marks" command.
+
+    The Open API `Mark.Insert()` makes associative notes, not part marks, so the
+    objects are selected and a macro runs the native command. Tekla reports no result
+    per object, so the caller reads the new marks back from the view.
+
+    Args:
+        handler: Drawing handler
+        model_path: Path to the open Tekla model
+        drawing_objs: Drawing objects to mark, from one view of the active drawing
+
+    Raises:
+        RuntimeError: If the objects cannot be selected or the macro fails.
+    """
+    ensure_macro_installed(CREATE_MARKS_MACRO, category="modeling")
+    # The return value is not reliable (False when the selection is unchanged), so read the selection back
+    # A view that is already selected makes selecting its objects fail, so start from an empty selection
+    handler.clear_drawing_selection()
+    handler.select_drawing_objects(drawing_objs)
+    if not handler.get_selected_drawing_objects():
+        raise RuntimeError("Could not select the drawing objects.")
+
+    result_file = get_mcp_data_dir(model_path) / "create_marks.result"
+    result_file.unlink(missing_ok=True)
+    try:
+        if run_macro(macro_name=CREATE_MARKS_MACRO).structured_content.get("status") != "success":
+            raise RuntimeError(f"Macro '{CREATE_MARKS_MACRO}' failed to start.")
+        # RunMacro only starts the macro, the result exists once it has finished
+        wait_for_macro(CREATE_MARKS_MACRO)
+        _check_macro_result(result_file, CREATE_MARKS_MACRO)
+    finally:
+        result_file.unlink(missing_ok=True)
+
+
+def _unit_marks(view: TeklaDrawingView, model: TeklaModel, member_to_unit: dict[str, str], unit_guids: set[str]) -> dict[tuple[str, float, float], list[tuple[Any, Any]]]:
+    """
+    Find the marks of a view that point at the given units, including empty ones.
+
+    Drawing objects have no identifier, so marks are grouped by their unit and insertion
+    point. Several marks can share a spot, so each key holds a list in view order.
+
+    Args:
+        view: Drawing view
+        model: Tekla model
+        member_to_unit: Embedded-detail member part GUID -> owning assembly GUID
+        unit_guids: GUIDs of the units
+
+    Returns:
+        (unit GUID, insertion X, insertion Y) -> list of (mark drawing object, content or None when empty).
+    """
+    found: dict[tuple[str, float, float], list[tuple[Any, Any]]] = {}
+    for obj in view.get_all_objects([Mark]) or []:
+        annotation = extract_annotation_content(obj, "marks", model)
+        target_guid = annotation.get("target_guid")
+        if target_guid is None:
+            continue
+        unit = member_to_unit.get(target_guid, target_guid)
+        if unit in unit_guids:
+            point = obj.InsertionPoint
+            found.setdefault((unit, round(point.X, 1), round(point.Y, 1)), []).append((obj, annotation.get("content")))
+    return found
+
+
+def _new_unit_marks(before: dict[tuple[str, float, float], list[tuple[Any, Any]]], after: dict[tuple[str, float, float], list[tuple[Any, Any]]]) -> list[tuple[str, Any, Any]]:
+    """
+    Compare two `_unit_marks` results and return the marks that appeared in between.
+
+    A spot that holds more marks than before counts its extra marks as new, so a new mark
+    placed on an old one is found too. The view lists new marks after the old ones.
+
+    Args:
+        before: Marks before the change
+        after: Marks after the change
+
+    Returns:
+        List of (unit GUID, mark drawing object, content or None when empty).
+    """
+    return [(key[0], mark, content) for key, marks in after.items() for mark, content in marks[len(before.get(key, [])) :]]
+
+
+def _mark_kind(element_type: str) -> str:
+    """
+    Tell which kind of mark an object gets: 'bolt', 'rebar' or 'part'.
+
+    Args:
+        element_type: Element type of the mark target
+
+    Returns:
+        The mark kind
+    """
+    if "Bolt" in element_type:
+        return "bolt"
+    return "rebar" if "Rebar" in element_type else "part"
+
+
+def _find_mark_properties_file(name: str, kind: str) -> Path | None:
+    """
+    Find the mark properties file of a mark kind.
+
+    Only a file of the kind's own mark type counts ('.pm' for parts, '.rm' then '.mrm'
+    for reinforcement, '.sm' for bolts), as another type holds other mark settings.
+    Folders are searched in Tekla's order: model, project, firm, then system.
+
+    Args:
+        name: Mark properties file name without extension
+        kind: Mark kind from `_mark_kind`
+
+    Returns:
+        Path of the file, or None if there is none.
+    """
+    extensions = {"part": (".pm",), "rebar": (".rm", ".mrm"), "bolt": (".sm",)}[kind]
+    folders = [(Path(TeklaModel().model_path) / "attributes", False)]
+    folders += [(Path(directory), True) for option in ("XS_PROJECT", "XS_FIRM") for directory in get_advanced_option_directories(option)]
+    # Tekla reads only the listed system folders, not their subfolders
+    folders += [(Path(directory), False) for directory in get_advanced_option_directories("XS_SYSTEM")]
+    for extension in extensions:
+        for folder, recursive in folders:
+            # Sorted, so a name found in several subfolders always gives the same file
+            matches = sorted(folder.rglob(f"{name}{extension}")) if recursive else [folder / f"{name}{extension}"]
+            found = next((path for path in matches if path.is_file()), None)
+            if found:
+                return found
+    return None
+
+
+def _load_mark_properties(model_path: str, marks: list[Any], name: str, kind: str) -> list[bool]:
+    """
+    Load a mark properties file onto the attributes of marks or associative notes.
+
+    The Open API loads mark properties only from '.note' files, which hold the same
+    settings as part, reinforcement and bolt mark files. The file is copied to a
+    temporary '.note' file for the load, with its dialog name changed to the note's. The
+    caller saves the marks with `Modify()` or `Insert()`.
+
+    Args:
+        model_path: Path to the open Tekla model
+        marks: Marks or associative notes, not yet saved
+        name: Mark properties file name without extension, 'standard' for Tekla's default
+        kind: Mark kind from `_mark_kind`, choosing the file type
+
+    Returns:
+        Per mark, in order, whether the file loaded onto it.
+    """
+    source = _find_mark_properties_file(name, kind)
+    if source is None:
+        # Tekla's own 'standard' mark file may not be on disk, the note default stands in for it
+        return [name == "standard" and bool(mark.Attributes.LoadAttributes("standard")) for mark in marks]
+    temporary = Path(model_path) / "attributes" / f"mcp_{uuid.uuid4().hex[:12]}.note"
+    # Older files name their dialog on every line ('pmark_dial.content_1'), which a note does not read as its own
+    temporary.write_bytes(re.sub(rb"(?m)^\w+_dial\.", b"note_dial.", source.read_bytes()))
+    try:
+        return [bool(mark.Attributes.LoadAttributes(temporary.stem)) for mark in marks]
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _insert_associative_notes(view: TeklaDrawingView, model: TeklaModel, unmarked: list[tuple[dict[str, Any], _MarkTarget]], name: str, kind: str) -> dict[str, tuple[str, str | None]]:
+    """
+    Add an associative note to each object that Tekla's add marks command gave no mark.
+
+    `Mark.Insert()` works in any view but makes an associative note, not a part mark.
+    A note is placed at the centre of its object. Tekla would otherwise put every note at
+    the view origin, so an object with no position gets no note.
+
+    Args:
+        view: View the objects are in
+        model: Tekla model
+        unmarked: (result record, target) pairs, from one view
+        name: Mark properties file name to load onto the notes, 'standard' for Tekla's default
+        kind: Mark kind from `_mark_kind`, choosing the file type
+
+    Returns:
+        Object GUID -> (outcome, message). The outcome is 'note' for a note that shows its
+        content, 'empty' for a note that shows nothing or 'failed' when no note was added.
+        The message is None for a note added as wanted.
+    """
+    outcome: dict[str, tuple[str, str | None]] = {}
+    placed: list[tuple[str, Any]] = []
+    for record, target in unmarked:
+        # One object failing must not stop the others or lose the commit of what was already added
+        try:
+            # An embedded detail gets one note, on its main part
+            anchor = target.drawing_objs[0]
+            model_obj = model.get_object_by_id(anchor.ModelIdentifier.ID)
+            centre = None
+            if model_obj is not None and hasattr(model_obj, "GetSolid"):
+                with WorkPlaneScope(model):
+                    solid = model_obj.GetSolid()
+                    if solid is not None:
+                        low, high = solid.MinimumPoint, solid.MaximumPoint
+                        centre = view.to_view_coords(Point((low.X + high.X) / 2, (low.Y + high.Y) / 2, (low.Z + high.Z) / 2))
+            if centre is None:
+                outcome[record["guid"]] = ("failed", "Tekla's add marks command made no mark, and the object has no solid to place an associative note at")
+                continue
+            note = Mark(anchor)
+            note.InsertionPoint = Point(centre[0], centre[1], 0)
+            placed.append((record["guid"], note))
+        except Exception as e:
+            outcome[record["guid"]] = ("failed", f"Tekla's add marks command made no mark, and adding an associative note failed: {type(e).__name__}: {e}")
+    if not placed:
+        return outcome
+
+    try:
+        loaded = _load_mark_properties(model.model_path, [note for _, note in placed], name, kind)
+    except Exception as e:
+        logger.warning("add_marks: loading '%s' onto associative notes failed: %s", name, e)
+        loaded = [False] * len(placed)
+    for (guid, note), note_loaded in zip(placed, loaded):
+        try:
+            if not note.Insert():
+                outcome[guid] = ("failed", "Tekla's add marks command made no mark, and the associative note could not be inserted either")
+            elif extract_annotation_content(note, "marks", model).get("content") is None:
+                outcome[guid] = ("empty", f"Added as an associative note, but the '{name}' mark properties show nothing for this object")
+            elif not note_loaded:
+                outcome[guid] = ("note", f"Added as an associative note, but mark properties '{name}' could not be loaded onto it")
+            else:
+                outcome[guid] = ("note", None)
+        except Exception as e:
+            outcome[guid] = ("failed", f"Tekla's add marks command made no mark, and adding an associative note failed: {type(e).__name__}: {e}")
+    return outcome
+
+
+# Mark properties file extensions for the objects `add_marks` marks: part, reinforcement, bolt and merged reinforcement marks
+MARK_PROPERTIES_EXTENSIONS = (".pm", ".rm", ".sm", ".mrm")
+
+
+def _require_mark_properties(names: set[str]) -> None:
+    """
+    Check that each mark properties file exists for at least one mark type.
+
+    Tekla loads nothing for an unknown name and reports no error, so a typo would leave the
+    marks as the view's mark settings make them. The same lookup is used as for the load.
+
+    Args:
+        names: Mark properties file names without extension
+
+    Raises:
+        ValueError: If a name matches no mark properties file.
+    """
+    missing = sorted(name for name in names if name != "standard" and not any(_find_mark_properties_file(name, kind) for kind in ("part", "rebar", "bolt")))
+    if missing:
+        raise ValueError(f"Mark properties file(s) not found: {missing}. Looked for {', '.join(MARK_PROPERTIES_EXTENSIONS)} files in the model, project, firm and system folders")
+
+
+@drawings_provider.tool(tags={"drawings"}, annotations={"readOnlyHint": False, "destructiveHint": False})
+@mcp_handler(scope="tool")
+def add_marks(
+    groups: Annotated[
+        list[MarkGroup],
+        Field(
+            description="Groups of objects to mark. The first group naming an object claims it",
+            min_length=1,
+        ),
+    ],
+    view_keys: Annotated[list[str] | None, Field(description="Views to mark in (from `get_drawing_views`). Omit for every non-sheet view, empty for none")] = None,
+    only_unmarked: Annotated[bool, Field(description="Skip objects that already have a mark")] = True,
+    add_notes_if_no_marks: Annotated[
+        list[str] | None,
+        Field(description="Views from `skipped_views` to add associative notes in instead. Only when the user asks"),
+    ] = None,
+) -> ToolResult:
+    """
+    Add part marks in the active drawing, with mark properties per group.
+
+    A view without part marks in its view properties is left as it is and listed in
+    `skipped_views`. Marks cannot be undone and are not arranged. The drawing selection
+    is cleared.
+
+    ### EXAMPLES
+    # Reinforcement with one file, class 1 with another, the rest with the view's mark settings
+    {"groups": [
+        {"object_types": ["rebar"], "filter": {"field": "rebar.name", "op": "Is Equal", "value": "*"}, "mark_properties": "REBAR_MARK"},
+        {"filter": {"field": "part.class", "op": "Is Equal", "value": 1}, "mark_properties": "WALL_MARK"},
+        {"all": true}
+    ]}
+    """
+    handler = TeklaDrawingHandler()
+    drawing = handler.require_active_drawing()
+    model = TeklaModel()
+
+    wanted = _resolve_group_selectors(groups)
+    _require_mark_properties({group.mark_properties for group in groups if group.mark_properties})
+    # A sheet holds no model objects to mark
+    views = [v for v in ([handler.get_view_by_key(key) for key in dict.fromkeys(view_keys)] if view_keys is not None else handler.get_drawing_views()) if not v.is_sheet]
+    note_views = set(add_notes_if_no_marks or [])
+    unknown_note_views = note_views - {v.view_key for v in views}
+    if unknown_note_views:
+        raise ValueError(f"`add_notes_if_no_marks` names views that are not marked in this call: {sorted(unknown_note_views)}")
+
+    # Each object lands in one bucket per view
+    # 'added_with_default_properties': marked, but the group's file did not load, or 'standard' in a note view for a group without one
+    # 'added_empty': marked, but the mark shows nothing
+    buckets: dict[str, list[dict[str, Any]]] = {name: [] for name in ("added", "added_with_default_properties", "added_empty", "added_as_notes", "skipped_already_marked", "failed")}
+    skipped_views: list[dict[str, Any]] = []
+    notes_ignored_views: list[str] = []
+    matched: set[str] = set()
+    unresolved_count = 0
+    # Set once Tekla's add command has run, from then on the drawing is committed even if a later view fails
+    touched = False
+    committed = True
+    try:
+        for view in views:
+            targets, member_to_unit, view_unresolved = _find_mark_targets(view, model)
+            unresolved_count += view_unresolved
+            marked = _collect_marked_units(view, model, member_to_unit)
+            members: list[tuple[dict[str, Any], _MarkTarget]] = []
+            for target in targets:
+                # The first group naming the object claims it
+                group_index = next((i for i, names in enumerate(wanted) if names is None or target.guids & names), None)
+                if group_index is None:
+                    continue
+                matched |= target.guids & (wanted[group_index] or set())
+                record = {"view_key": view.view_key, "guid": target.guid, "element_type": target.element_type, "group": group_index}
+                if only_unmarked and target.guid in marked:
+                    buckets["skipped_already_marked"].append(record)
+                else:
+                    members.append((record, target))
+            if not members:
+                continue
+
+            # Tekla's add command marks an object in only one view when it is selected in several, so each view gets its own run
+            # It gives no per-object result, so the marks that appeared are read back
+            units = {target.guid for _, target in members}
+            marks_before = _unit_marks(view, model, member_to_unit, units)
+            # An object with no visible mark but a blank part mark from an earlier run reuses it, so a repeated call
+            # does not pile up blank marks in a view without part marks
+            new_marks: dict[str, list[tuple[Any, Any]]] = {}
+            for (unit, _, _), unit_marks in marks_before.items():
+                if unit not in marked:
+                    new_marks.setdefault(unit, []).extend((mark, None) for mark, content in unit_marks if content is None and not mark.IsAssociativeNote)
+            new_marks = {unit: unit_marks for unit, unit_marks in new_marks.items() if unit_marks}
+            to_run = [(record, target) for record, target in members if target.guid not in new_marks]
+            if to_run:
+                try:
+                    touched = True
+                    _create_marks(handler, model.model_path, [obj for _, target in to_run for obj in target.drawing_objs])
+                except Exception as e:
+                    error = str(e) if isinstance(e, RuntimeError) else f"{type(e).__name__}: {e}"
+                    logger.warning("add_marks: run in view %s failed: %s", view.view_key, error)
+                    buckets["failed"].extend({**record, "error": error} for record, _ in members)
+                    continue
+                for unit, mark, content in _new_unit_marks(marks_before, _unit_marks(view, model, member_to_unit, units)):
+                    new_marks.setdefault(unit, []).append((mark, content))
+
+            # A view where no object got a visible mark has no part marks configured. It takes an object that was not marked
+            # before to tell, as Tekla may add no further mark to a marked one in any view
+            no_part_marks = bool(units - marked) and not any(content is not None for unit_marks in new_marks.values() for _, content in unit_marks)
+            if no_part_marks and view.view_key not in note_views:
+                blank_count = sum(len(unit_marks) for unit_marks in new_marks.values())
+                message = f"No visible part mark was added in view '{view.name or view.view_key}'. Part marks are not configured in its view properties, are switched off, or show nothing for these objects, so no mark properties file was loaded. If that is intentional, nothing more is needed. To add associative notes there instead, call `add_marks` again with `add_notes_if_no_marks` set to ['{view.view_key}']."
+                if blank_count:
+                    message += f" The view has {blank_count} blank mark(s) from Tekla's add marks command, which were not removed."
+                skipped_views.append({"view_key": view.view_key, "view_name": view.name, "objects": len(members), "blank_marks_left": blank_count, "guids": sorted(units), "message": message})
+                continue
+            if not no_part_marks and view.view_key in note_views:
+                notes_ignored_views.append(view.view_key)
+
+            # (file name, mark kind) -> objects to load it onto, or to add a note to
+            loads: dict[tuple[str, str], list[tuple[dict[str, Any], list[Any]]]] = {}
+            notes: dict[tuple[str, str], list[tuple[dict[str, Any], _MarkTarget]]] = {}
+            for record, target in members:
+                properties = groups[record["group"]].mark_properties
+                key = (properties or "standard", _mark_kind(target.element_type))
+                unit_marks = new_marks.get(target.guid, [])
+                if unit_marks and (properties or no_part_marks):
+                    loads.setdefault(key, []).append((record, [mark for mark, _ in unit_marks]))
+                elif unit_marks and any(content is not None for _, content in unit_marks):
+                    buckets["added"].append(record)
+                elif unit_marks:
+                    buckets["added_empty"].append(
+                        {**record, "error": "The mark was added with the view's mark settings, but they show nothing for this object. Give the group a `mark_properties` file"}
+                    )
+                elif no_part_marks:
+                    notes.setdefault(key, []).append((record, target))
+                elif target.guid in marked:
+                    buckets["failed"].append({**record, "error": "No new mark appeared. Tekla may not add a further mark to an object that already has one in the view"})
+                else:
+                    buckets["failed"].append({**record, "error": "No mark appeared after the add marks command. The view's mark settings may leave out this object type"})
+
+            for (name, kind), items in loads.items():
+                all_marks = [mark for _, marks in items for mark in marks]
+                try:
+                    loaded = dict(zip(map(id, all_marks), _load_mark_properties(model.model_path, all_marks, name, kind)))
+                except Exception as e:
+                    loaded = {}
+                    logger.warning("add_marks: loading '%s' in view %s failed: %s", name, view.view_key, e)
+                for record, marks in items:
+                    try:
+                        saved = all([loaded.get(id(mark), False) and mark.Modify() for mark in marks])
+                        # A mark that is not saved keeps the view's mark settings, so the content is read back from the drawing
+                        for mark in marks:
+                            mark.Select()
+                        visible = any(extract_annotation_content(mark, "marks", model).get("content") is not None for mark in marks)
+                    except Exception as e:
+                        logger.warning("add_marks: saving a mark in view %s failed: %s", view.view_key, e)
+                        saved = visible = False
+                    if not saved:
+                        bucket = "added_with_default_properties" if visible else "added_empty"
+                        buckets[bucket].append({**record, "error": f"Mark properties '{name}' could not be loaded onto the mark. Check that a '{name}' file exists for this mark type"})
+                    elif not visible:
+                        buckets["added_empty"].append({**record, "error": f"The mark shows nothing after loading '{name}'. Check that the file is made for this mark type"})
+                    elif not groups[record["group"]].mark_properties:
+                        buckets["added_with_default_properties"].append({**record, "error": "Part marks are not configured in the view properties, so the mark got the 'standard' mark properties"})
+                    else:
+                        buckets["added"].append(record)
+
+            for (name, kind), note_items in notes.items():
+                outcomes = _insert_associative_notes(view, model, note_items, name, kind)
+                for record, _ in note_items:
+                    outcome, note_message = outcomes[record["guid"]]
+                    bucket = {"note": "added_as_notes", "empty": "added_empty", "failed": "failed"}[outcome]
+                    buckets[bucket].append({**record, "error": note_message} if note_message else record)
+    finally:
+        if touched:
+            committed = drawing.commit_changes()
+
+    failed = buckets["failed"]
+    marked_count = sum(len(buckets[name]) for name in ("added", "added_with_default_properties", "added_empty", "added_as_notes"))
+    if not marked_count and failed and not skipped_views:
+        raise RuntimeError(f"No mark could be added, {len(failed)} failed. First error: {failed[0]['error']}")
+    if not committed:
+        raise RuntimeError("CommitChanges() failed after adding marks.")
+
+    counts = {f"{name}_count": len(entries) for name, entries in buckets.items()}
+    logger.info("add_marks: %d view(s), %d view(s) skipped, %d unresolved, %s", len(views), len(skipped_views), unresolved_count, counts)
+    issues = marked_count != len(buckets["added"]) or failed or skipped_views
+    result: dict[str, Any] = {
+        "status": "partial" if marked_count and issues else "success" if marked_count else "warning",
+        # First, so that a caller relaying the result does not drop it
+        "skipped_views": skipped_views,
+        "view_keys": [v.view_key for v in views],
+        **counts,
+        "unresolved_count": unresolved_count,
+        "groups": [
+            {"group": i, "mark_properties": group.mark_properties, **{f"{name}_count": sum(1 for r in entries if r["group"] == i) for name, entries in buckets.items()}}
+            for i, group in enumerate(groups)
+        ],
+        **buckets,
+    }
+    if notes_ignored_views:
+        result["add_notes_ignored_views"] = notes_ignored_views
+        result["add_notes_ignored_message"] = "These views have part marks configured, so no associative notes were added in them"
+    # A filter is model-wide, so only explicit GUIDs can be reported as missing from the views
+    explicit = {normalize_guid(guid) for group in groups for guid in group.guids or []}
+    if explicit:
+        result["guids_not_in_views"] = sorted(explicit - matched)
+    if skipped_views and not marked_count:
+        result["message"] = " ".join(entry["message"] for entry in skipped_views)
+    elif not marked_count:
+        result["message"] = "No mark was added. Nothing selected is shown in the views, or every selected object is already marked."
+    return ToolResult(structured_content=flag_empty_scope(result, view_keys, "No views given, nothing marked"))
 
 
 @drawings_provider.tool(tags={"drawings"}, annotations={"readOnlyHint": False, "destructiveHint": True})

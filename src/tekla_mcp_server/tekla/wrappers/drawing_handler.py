@@ -264,6 +264,25 @@ class TeklaDrawingHandler:
         """
         return self._handler.GetDrawingObjectSelector().SelectObjects(to_array_list(objects), False)
 
+    def clear_drawing_selection(self) -> None:
+        """
+        Unselect everything in the active drawing.
+        """
+        self._handler.GetDrawingObjectSelector().UnselectAllObjects()
+
+    def get_selected_drawing_objects(self) -> list[DrawingObject]:
+        """
+        Get the drawing objects currently selected in the active drawing.
+
+        Returns:
+            Selected drawing objects, empty if nothing is selected
+        """
+        enumerator = self._handler.GetDrawingObjectSelector().GetSelected()
+        selected = []
+        while enumerator.MoveNext():
+            selected.append(enumerator.Current)
+        return selected
+
     def unselect_drawing_objects(self, objects: list[DrawingObject]) -> bool:
         """
         Unselect the given drawing objects in the active drawing.
