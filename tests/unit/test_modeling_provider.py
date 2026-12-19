@@ -425,3 +425,175 @@ def test_failed_plane_restore_is_reported_in_the_move_result(operation):
         result = _run(False, [[part]])
     assert (result["total"], result["succeeded"]) == (1, 1)
     assert "could not be restored" in result["message"]
+
+
+def _weld_model(main_raw: MagicMock | None) -> tuple[MagicMock, MagicMock]:
+    """Build a mocked model returning the main object, and the mocked `Weld` class."""
+    model = MagicMock()
+    model.get_object_by_guid.return_value = main_raw
+    model.commit_changes.return_value = True
+    weld_class = MagicMock()
+    weld_class.return_value.Insert.return_value = True
+    return model, weld_class
+
+
+def _run_weld(main: MagicMock | None, selected: list[MagicMock], weld_class: MagicMock, model: MagicMock, **kwargs) -> dict:
+    """Run `weld_parts` with the wrapped main part and selection patched in."""
+    with (
+        patch.object(mp, "TeklaModel", return_value=model),
+        patch.object(mp, "Weld", weld_class),
+        patch.object(mp, "wrap_model_object", return_value=main),
+        patch.object(mp, "wrap_model_objects", return_value=selected),
+    ):
+        return mp.weld_parts(main_part_guid="main", **kwargs).structured_content
+
+
+def _weldable(part_id: int) -> MagicMock:
+    """Build a mocked wrapped `TeklaPart`."""
+    part = MagicMock(spec=mp.TeklaPart)
+    part.id = part_id
+    part.guid = f"guid-{part_id}"
+    part.name = f"name-{part_id}"
+    part.profile = "HEA300"
+    part.position = f"pos-{part_id}"
+    return part
+
+
+def test_weld_parts_welds_every_selected_part_to_the_main_part():
+    main, first, second = _weldable(1), _weldable(2), _weldable(3)
+    model, weld_class = _weld_model(MagicMock())
+
+    result = _run_weld(main, [first, second], weld_class, model)
+
+    assert weld_class.return_value.Insert.call_count == 2
+    assert weld_class.return_value.MainObject == main.model_object
+    assert result["status"] == "success"
+    assert [w["guid"] for w in result["welded"]] == ["guid-2", "guid-3"]
+    model.commit_changes.assert_called_once()
+
+
+def test_weld_parts_result_names_the_main_and_the_welded_parts():
+    main, other = _weldable(1), _weldable(2)
+    model, weld_class = _weld_model(MagicMock())
+
+    result = _run_weld(main, [other], weld_class, model)
+
+    assert result["main_part"] == {"guid": "guid-1", "name": "name-1", "profile": "HEA300", "position": "pos-1"}
+    assert result["welded"] == [{"guid": "guid-2", "name": "name-2", "profile": "HEA300", "position": "pos-2"}]
+
+
+def test_weld_parts_skips_main_part_and_non_parts():
+    main, other = _weldable(1), _weldable(2)
+    model, weld_class = _weld_model(MagicMock())
+    bolt = MagicMock()
+    bolt.id, bolt.guid = 9, "guid-9"
+
+    result = _run_weld(main, [main, bolt, other], weld_class, model)
+
+    assert [w["guid"] for w in result["welded"]] == ["guid-2"]
+    assert result["skipped"] == [{"guid": "guid-1", "reason": "is_main_part"}, {"guid": "guid-9", "reason": "not_a_part"}]
+    assert result["status"] == "partial"
+
+
+def test_weld_parts_failed_insert_is_skipped():
+    main, other = _weldable(1), _weldable(2)
+    model, weld_class = _weld_model(MagicMock())
+    weld_class.return_value.Insert.return_value = False
+
+    result = _run_weld(main, [other], weld_class, model)
+
+    assert result["status"] == "warning"
+    assert result["skipped"] == [{"guid": "guid-2", "reason": "insert_failed"}]
+    model.commit_changes.assert_not_called()
+
+
+def test_weld_parts_main_not_found():
+    model, weld_class = _weld_model(None)
+
+    result = _run_weld(None, [], weld_class, model)
+
+    assert result["status"] == "error"
+
+
+def test_weld_parts_failed_commit_is_an_error_that_warns_against_retrying():
+    main, other = _weldable(1), _weldable(2)
+    model, weld_class = _weld_model(MagicMock())
+    model.commit_changes.return_value = False
+
+    result = _run_weld(main, [other], weld_class, model)
+
+    assert result["status"] == "error"
+    assert result["commit_success"] is False
+    assert "before welding again" in result["message"]
+
+
+@pytest.mark.parametrize(("option", "shop_weld"), [("workshop", True), ("site", False)])
+def test_weld_parts_workshop_or_site(option, shop_weld):
+    main, other = _weldable(1), _weldable(2)
+    model, weld_class = _weld_model(MagicMock())
+
+    _run_weld(main, [other], weld_class, model, weld_workshop_site=option)
+
+    assert weld_class.return_value.ShopWeld is shop_weld
+
+
+def test_weld_parts_is_workshop_by_default():
+    main, other = _weldable(1), _weldable(2)
+    model, weld_class = _weld_model(MagicMock())
+
+    _run_weld(main, [other], weld_class, model)
+
+    assert weld_class.return_value.ShopWeld is True
+
+
+def test_weld_parts_writes_the_settings_on_each_weld_before_the_insert():
+    main, first, second = _weldable(1), _weldable(2), _weldable(3)
+    model, weld_class = _weld_model(MagicMock())
+    at_insert: list[tuple] = []
+    weld = weld_class.return_value
+    weld.Insert.side_effect = lambda: at_insert.append((weld.SizeAbove, weld.PrefixAboveLine, weld.AroundWeld, weld.ShopWeld, weld.LengthBelow)) or True
+
+    result = _run_weld(main, [first, second], weld_class, model, weld_size_above=6.0, weld_prefix_above="a", weld_edge_around="around", weld_workshop_site="site", weld_length_below=0.0)
+
+    assert result["status"] == "success"
+    assert at_insert == [(6.0, "a", True, False, 0.0)] * 2
+
+
+@pytest.mark.parametrize(
+    ("settings", "named"),
+    [
+        ({"weld_type_above": "no_such_type"}, "weld_type_above"),
+        ({"weld_type_above": "fillet", "weld_type_below": "bogus"}, "weld_type_below"),
+        ({"weld_size_above": -1.0}, "weld_size_above"),
+        ({"weld_length_below": float("nan")}, "weld_length_below"),
+        ({"weld_size_below": float("inf")}, "weld_size_below"),
+    ],
+)
+def test_weld_parts_invalid_settings_stop_before_any_weld(settings, named):
+    main, other = _weldable(1), _weldable(2)
+    model, weld_class = _weld_model(MagicMock())
+
+    result = _run_weld(main, [other], weld_class, model, **settings)
+
+    assert result["status"] == "error"
+    assert named in result["message"]
+    weld_class.return_value.Insert.assert_not_called()
+    model.commit_changes.assert_not_called()
+
+
+def test_weld_parts_is_marked_destructive_because_it_merges_assemblies():
+    tool = mp.modeling_provider._components["tool:weld_parts@"]
+    assert tool.annotations.destructive_hint is True
+    assert tool.annotations.read_only_hint is False
+
+
+def test_weld_parts_unnumbered_part_has_a_placeholder_position_and_is_still_welded():
+    main, other = _weldable(1), _weldable(2)
+    type(other).position = property(lambda self: (_ for _ in ()).throw(RuntimeError("Failed to retrieve property `PART_POS`.")))
+    model, weld_class = _weld_model(MagicMock())
+
+    result = _run_weld(main, [other], weld_class, model)
+
+    assert result["status"] == "success"
+    assert result["welded"][0]["position"] == "(?)"
+    model.commit_changes.assert_called_once()

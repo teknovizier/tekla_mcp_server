@@ -19,12 +19,13 @@ from tekla_mcp_server.providers.modeling_provider import (
     modify_elements_geometry,
     place_grid,
     create_phase,
+    weld_parts,
 )
 from tekla_mcp_server.providers.selection_provider import select_elements_by_guid
 from tekla_mcp_server.models import BeamInput, ColumnInput, ContourPointInsert, ContourPointMove, DisplacementInput, FilterCondition, PanelInput, SlabInput, PointInput, PositionInput
 from tekla_mcp_server.tekla.filter_builder import build_filter_expression
 from tekla_mcp_server.tekla.wrappers.model import TeklaModel
-from tekla_mcp_server.tekla.wrappers.model_object import wrap_model_object, TeklaAssembly
+from tekla_mcp_server.tekla.wrappers.model_object import resolve_weld_type, wrap_model_object, TeklaAssembly
 from tekla_mcp_server.tekla.loader import Beam, BooleanPart, BoltXYList, Chamfer, ContourPlate, Fitting, Point, Polygon, SingleRebar, Vector, Weld
 
 
@@ -1371,3 +1372,335 @@ def test_modify_geometry_rejects_an_invalid_work_plane():
 
     assert result.structured_content["status"] == "error"
     _assert_points(_snapshot(handler, obj), [(0.0, 0.0, 0.0), (2000.0, 0.0, 0.0)])
+
+
+def _place_welding_beams(count: int) -> list[str]:
+    """Place `count` beams side by side along Y, touching each other, and return their GUIDs."""
+    beams = [
+        BeamInput(
+            start_point=PointInput(x=0, y=index * 300, z=0),
+            end_point=PointInput(x=2000, y=index * 300, z=0),
+            profile="300*600",
+            material="C30/37",
+            tekla_class=11,
+            name=f"MCP_TEST_WELD_BEAM_{index}",
+        )
+        for index in range(count)
+    ]
+    result = place_beams(beams=beams).structured_content
+    assert result["succeeded"] == count
+    return [r["guid"] for r in result["results"]]
+
+
+def _welds_of(guid: str) -> list:
+    """Return the welds attached to the part with the given GUID."""
+    part = TeklaModel().get_objects_by_guid([guid])[0]
+    enumerator = part.GetWelds()
+    return [enumerator.Current for _ in iter(enumerator.MoveNext, False)]
+
+
+def _assembly_id(guid: str) -> int:
+    """Return the ID of the assembly the part with the given GUID belongs to."""
+    return TeklaModel().get_objects_by_guid([guid])[0].GetAssembly().Identifier.ID
+
+
+def _main_part_guid_of_assembly(guid: str) -> str:
+    """Return the GUID of the main part of the assembly the part with the given GUID belongs to."""
+    return TeklaModel().get_objects_by_guid([guid])[0].GetAssembly().GetMainPart().Identifier.GUID.ToString().lower()
+
+
+def test_weld_parts_welds_selected_beams_to_main_part():
+    """Each selected beam gets a weld to the main beam and ends up in the main beam's assembly."""
+    main_guid, first_guid, second_guid = _place_welding_beams(3)
+    select_elements_by_guid(guids=[first_guid, second_guid])
+
+    result = weld_parts(main_part_guid=main_guid).structured_content
+
+    assert result["status"] == "success"
+    assert result["welded_count"] == 2
+    assert sorted(w["guid"] for w in result["welded"]) == sorted([first_guid, second_guid])
+    for guid in (first_guid, second_guid):
+        welds = _welds_of(guid)
+        assert len(welds) == 1
+        assert welds[0].MainObject.Identifier.GUID.ToString().lower() == main_guid.lower()
+        assert welds[0].SecondaryObject.Identifier.GUID.ToString().lower() == guid.lower()
+        # A workshop weld, as Tekla's own weld command makes
+        assert welds[0].ShopWeld is True
+        # Tekla combines the parts of a workshop weld into one assembly
+        assert _assembly_id(guid) == _assembly_id(main_guid)
+    assert _main_part_guid_of_assembly(first_guid) == main_guid.lower()
+
+
+def test_weld_parts_skips_main_part_selected_with_the_others():
+    """The main part in the selection is skipped, the other parts are welded to it."""
+    main_guid, other_guid = _place_welding_beams(2)
+    select_elements_by_guid(guids=[main_guid, other_guid])
+
+    result = weld_parts(main_part_guid=main_guid).structured_content
+
+    assert result["status"] == "partial"
+    assert [w["guid"] for w in result["welded"]] == [other_guid]
+    assert [s["reason"] for s in result["skipped"]] == ["is_main_part"]
+    assert _welds_of(main_guid) != [] and len(_welds_of(other_guid)) == 1
+    assert _assembly_id(other_guid) == _assembly_id(main_guid)
+
+
+def test_weld_parts_unknown_main_part_is_an_error():
+    """A main part GUID that is not in the model is an error."""
+    (other_guid,) = _place_welding_beams(1)
+    select_elements_by_guid(guids=[other_guid])
+
+    result = weld_parts(main_part_guid="00000000-0000-0000-0000-000000000000").structured_content
+
+    assert result["status"] == "error"
+    assert _welds_of(other_guid) == []
+    assert TeklaModel().get_objects_by_guid([other_guid])[0].GetAssembly().GetMainPart().Identifier.GUID.ToString().lower() == other_guid.lower()
+
+
+def test_weld_parts_site_option_makes_site_welds():
+    """With `weld_workshop_site="site"` the welds are site welds."""
+    main_guid, other_guid = _place_welding_beams(2)
+    select_elements_by_guid(guids=[other_guid])
+
+    result = weld_parts(main_part_guid=main_guid, weld_workshop_site="site").structured_content
+
+    assert result["status"] == "success"
+    assert [weld.ShopWeld for weld in _welds_of(other_guid)] == [False]
+    # The parts of a site weld stay in their own assemblies
+    assert _assembly_id(other_guid) != _assembly_id(main_guid)
+
+
+def test_weld_parts_applies_weld_settings():
+    """The `weld_*` settings reach every weld, the same way `set_elements_properties` writes them."""
+    main_guid, first_guid, second_guid = _place_welding_beams(3)
+    select_elements_by_guid(guids=[first_guid, second_guid])
+
+    result = weld_parts(
+        main_part_guid=main_guid,
+        weld_type_above="fillet",
+        weld_type_below="none",
+        weld_prefix_above="a",
+        weld_size_above=4.0,
+        weld_length_above=150.0,
+        weld_edge_around="edge",
+    ).structured_content
+
+    assert result["status"] == "success"
+    for guid in (first_guid, second_guid):
+        (weld,) = _welds_of(guid)
+        assert str(weld.TypeAbove).endswith("FILLET")
+        assert str(weld.TypeBelow).endswith("NONE")
+        assert weld.PrefixAboveLine == "a"
+        assert weld.SizeAbove == pytest.approx(4.0)
+        assert weld.LengthAbove == pytest.approx(150.0)
+        assert weld.AroundWeld is False
+        # Settings do not change the workshop default or the assembly Tekla makes for it
+        assert weld.ShopWeld is True
+        assert _assembly_id(guid) == _assembly_id(main_guid)
+
+
+def test_weld_parts_unknown_weld_type_makes_no_weld():
+    """An unknown weld type is an error before any weld is made."""
+    main_guid, other_guid = _place_welding_beams(2)
+    select_elements_by_guid(guids=[other_guid])
+
+    result = weld_parts(main_part_guid=main_guid, weld_type_above="no_such_type").structured_content
+
+    assert result["status"] == "error"
+    assert _welds_of(other_guid) == []
+
+
+# Weld type names as `get_elements_properties` reports them, the lookup adds the 'WELD_TYPE_' prefix
+_WELD_TYPES = [
+    "fillet",
+    "none",
+    "plug",
+    "slot",
+    "seam",
+    "spot",
+    "square_groove_square_butt",
+    "bevel_groove_single_bevel_butt",
+    "partial_penetration_square_groove_plus_fillet",
+    "steep_flanked_bevel_groove_single_v_butt",
+]
+
+
+def _weld_selected_beams(secondary_count: int, **settings) -> tuple[dict, str, list[str]]:
+    """Place a main beam and `secondary_count` beams, weld the secondaries to it, and return the result, the main GUID and the secondary GUIDs."""
+    main_guid, *secondary_guids = _place_welding_beams(secondary_count + 1)
+    select_elements_by_guid(guids=secondary_guids)
+    return weld_parts(main_part_guid=main_guid, **settings).structured_content, main_guid, secondary_guids
+
+
+@pytest.mark.parametrize("side", ["above", "below"])
+@pytest.mark.parametrize("weld_type", _WELD_TYPES)
+def test_weld_parts_accepts_every_weld_type(weld_type, side):
+    """Each weld type name is accepted on both sides of the weld line and read back from Tekla."""
+    result, _, (guid,) = _weld_selected_beams(1, **{f"weld_type_{side}": weld_type})
+
+    assert result["status"] == "success", result
+    (weld,) = _welds_of(guid)
+    assert getattr(weld, f"Type{side.capitalize()}") == resolve_weld_type(weld_type)
+
+
+@pytest.mark.parametrize("side", ["above", "below"])
+@pytest.mark.parametrize("size", [0.0, 2.5, 6.0, 12.75])
+def test_weld_parts_accepts_weld_sizes(size, side):
+    """Weld sizes from 0 to a large fraction of a mm are written on both sides."""
+    result, _, (guid,) = _weld_selected_beams(1, **{f"weld_size_{side}": size})
+
+    assert result["status"] == "success", result
+    (weld,) = _welds_of(guid)
+    assert getattr(weld, f"Size{side.capitalize()}") == pytest.approx(size)
+
+
+@pytest.mark.parametrize("side", ["above", "below"])
+@pytest.mark.parametrize("length", [0.0, 50.0, 300.0])
+def test_weld_parts_accepts_weld_lengths(length, side):
+    """Weld lengths are written on both sides, 0 meaning the full length."""
+    result, _, (guid,) = _weld_selected_beams(1, **{f"weld_length_{side}": length})
+
+    assert result["status"] == "success", result
+    (weld,) = _welds_of(guid)
+    assert getattr(weld, f"Length{side.capitalize()}") == pytest.approx(length)
+
+
+@pytest.mark.parametrize("side", ["above", "below"])
+@pytest.mark.parametrize("prefix", ["a", "s", "z"])
+def test_weld_parts_accepts_size_prefixes(prefix, side):
+    """Size prefixes are written on both sides."""
+    result, _, (guid,) = _weld_selected_beams(1, **{f"weld_prefix_{side}": prefix})
+
+    assert result["status"] == "success", result
+    (weld,) = _welds_of(guid)
+    assert getattr(weld, f"Prefix{side.capitalize()}Line") == prefix
+
+
+@pytest.mark.parametrize("workshop_site", ["workshop", "site"])
+@pytest.mark.parametrize("edge_around", ["edge", "around"])
+def test_weld_parts_accepts_edge_around_and_workshop_site_in_every_combination(edge_around, workshop_site):
+    """Edge or around combined with workshop or site, and Tekla merges the assemblies only for a workshop weld."""
+    result, main_guid, (guid,) = _weld_selected_beams(1, weld_edge_around=edge_around, weld_workshop_site=workshop_site)
+
+    assert result["status"] == "success", result
+    (weld,) = _welds_of(guid)
+    assert weld.AroundWeld is (edge_around == "around")
+    assert weld.ShopWeld is (workshop_site == "workshop")
+    assert (_assembly_id(guid) == _assembly_id(main_guid)) is (workshop_site == "workshop")
+
+
+@pytest.mark.parametrize("secondary_count", [1, 3, 5])
+def test_weld_parts_welds_any_number_of_selected_parts_with_the_same_settings(secondary_count):
+    """The settings reach every weld whatever the number of selected parts."""
+    result, main_guid, secondary_guids = _weld_selected_beams(secondary_count, weld_type_above="fillet", weld_size_above=5.0, weld_length_above=120.0)
+
+    assert result["status"] == "success", result
+    assert result["welded_count"] == secondary_count
+    for guid in secondary_guids:
+        (weld,) = _welds_of(guid)
+        assert (weld.TypeAbove, weld.SizeAbove, weld.LengthAbove) == (resolve_weld_type("fillet"), pytest.approx(5.0), pytest.approx(120.0))
+        assert _assembly_id(guid) == _assembly_id(main_guid)
+
+
+def test_weld_parts_accepts_all_settings_on_both_sides_at_once():
+    """Every `weld_*` input given in one call, with different values on the two sides."""
+    result, _, (guid,) = _weld_selected_beams(
+        1,
+        weld_type_above="fillet",
+        weld_type_below="plug",
+        weld_prefix_above="a",
+        weld_prefix_below="s",
+        weld_size_above=4.0,
+        weld_size_below=8.0,
+        weld_length_above=100.0,
+        weld_length_below=200.0,
+        weld_edge_around="around",
+        weld_workshop_site="site",
+    )
+
+    assert result["status"] == "success", result
+    (weld,) = _welds_of(guid)
+    assert (weld.TypeAbove, weld.TypeBelow) == (resolve_weld_type("fillet"), resolve_weld_type("plug"))
+    assert (weld.PrefixAboveLine, weld.PrefixBelowLine) == ("a", "s")
+    assert (weld.SizeAbove, weld.SizeBelow) == (pytest.approx(4.0), pytest.approx(8.0))
+    assert (weld.LengthAbove, weld.LengthBelow) == (pytest.approx(100.0), pytest.approx(200.0))
+    assert weld.AroundWeld is True
+    assert weld.ShopWeld is False
+
+
+@pytest.mark.parametrize("settings", [{"weld_size_above": -1.0}, {"weld_length_below": -5.0}, {"weld_size_below": float("nan")}, {"weld_length_above": float("inf")}])
+def test_weld_parts_rejects_invalid_numbers_before_any_weld(settings):
+    """A negative or non-finite number is an error that names the setting, and no weld is made."""
+    result, _, (guid,) = _weld_selected_beams(1, **settings)
+
+    assert result["status"] == "error", result
+    assert next(iter(settings)) in result["message"]
+    assert _welds_of(guid) == []
+
+
+@pytest.mark.parametrize("settings", [{"weld_type_above": "no_such_type"}, {"weld_type_below": "no_such_type"}, {"weld_type_above": "fillet", "weld_type_below": "bogus"}])
+def test_weld_parts_rejects_unknown_weld_types_before_any_weld(settings):
+    """An unknown type on either side stops the call, even when the other side is valid, and no weld is made."""
+    result, _, secondary_guids = _weld_selected_beams(2, **settings)
+
+    assert result["status"] == "error", result
+    assert all(_welds_of(guid) == [] for guid in secondary_guids)
+
+
+def test_weld_parts_result_names_the_main_and_the_welded_parts():
+    """The result carries name, profile and position, so the detailer can check what was welded."""
+    result, main_guid, (guid,) = _weld_selected_beams(1)
+
+    assert result["main_part"]["guid"] == main_guid
+    assert result["main_part"]["name"] == "MCP_TEST_WELD_BEAM_0"
+    assert result["main_part"]["profile"] == "300*600"
+    assert (result["welded"][0]["guid"], result["welded"][0]["name"]) == (guid, "MCP_TEST_WELD_BEAM_1")
+    assert set(result["welded"][0]) == {"guid", "name", "profile", "position"}
+
+
+def _assembly_of(main_guid: str, secondary_guid: str):
+    """Combine two placed parts into one assembly and return it."""
+    model = TeklaModel()
+    main, secondary = model.get_objects_by_guid([main_guid])[0], model.get_objects_by_guid([secondary_guid])[0]
+    assembly = main.GetAssembly()
+    assert assembly.Add(secondary)
+    assert assembly.Modify()
+    return assembly
+
+
+def _place_beam_pair_as_assembly() -> tuple[str, str]:
+    """Place two beams, combine them into one assembly and return the GUIDs of the main part and of the secondary."""
+    main_guid, secondary_guid = _place_welding_beams(2)
+    _assembly_of(main_guid, secondary_guid)
+    TeklaModel().commit_changes()
+    return main_guid, secondary_guid
+
+
+def test_weld_parts_workshop_weld_merges_the_whole_assembly_of_a_welded_part():
+    """Welding one part of a larger assembly by a workshop weld moves the whole assembly into the main part's assembly."""
+    target_guid, other_guid = _place_welding_beams(2)
+    cast_main_guid, cast_secondary_guid = _place_beam_pair_as_assembly()
+    select_elements_by_guid(guids=[cast_secondary_guid])
+
+    result = weld_parts(main_part_guid=target_guid).structured_content
+
+    assert result["status"] == "success", result
+    target_assembly = _assembly_id(target_guid)
+    # The welded part was a secondary, its assembly's main part comes along
+    assert _assembly_id(cast_secondary_guid) == target_assembly
+    assert _assembly_id(cast_main_guid) == target_assembly
+    assert _assembly_id(other_guid) != target_assembly
+
+
+def test_weld_parts_site_weld_leaves_the_assembly_of_a_welded_part_alone():
+    """A site weld changes no assembly."""
+    target_guid, _ = _place_welding_beams(2)
+    cast_main_guid, cast_secondary_guid = _place_beam_pair_as_assembly()
+    cast_assembly = _assembly_id(cast_main_guid)
+    select_elements_by_guid(guids=[cast_secondary_guid])
+
+    result = weld_parts(main_part_guid=target_guid, weld_workshop_site="site").structured_content
+
+    assert result["status"] == "success", result
+    assert _assembly_id(cast_main_guid) == _assembly_id(cast_secondary_guid) == cast_assembly
+    assert _assembly_id(target_guid) != cast_assembly

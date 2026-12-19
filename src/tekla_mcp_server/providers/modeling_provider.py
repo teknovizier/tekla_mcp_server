@@ -39,10 +39,12 @@ from tekla_mcp_server.tekla.wrappers.model_object import (
     TeklaContourPlate,
     TeklaReinforcement,
     TeklaWeld,
+    weld_attribute_writes,
+    wrap_model_object,
     wrap_model_objects,
 )
 from tekla_mcp_server.tekla.wrappers.model import TeklaModel
-from tekla_mcp_server.tekla.loader import Grid, Connection, Operation, Phase, Point, Seam, Vector, ViewHandler
+from tekla_mcp_server.tekla.loader import Grid, Connection, Operation, Phase, Point, Seam, Vector, ViewHandler, Weld
 from tekla_mcp_server.tekla.utils import WorkPlaneScope, get_active_views
 
 
@@ -999,6 +1001,131 @@ def delete_elements() -> ToolResult:
     }
     if commit_success is not None:
         result["commit_success"] = commit_success
+    return ToolResult(structured_content=result)
+
+
+def _weld_part_summary(part: TeklaPart) -> dict[str, str]:
+    """
+    Describe a welded part so the result can be checked against the model.
+
+    Args:
+        part: Wrapped part
+
+    Returns:
+        GUID, name, profile and position of the part, the position is '(?)' for a part that is not numbered
+    """
+    # The position does not exist before the part is numbered, which must not fail a weld that is already made
+    try:
+        position = part.position
+    except Exception:
+        position = "(?)"
+    return {"guid": part.guid, "name": part.name, "profile": part.profile, "position": position}
+
+
+@modeling_provider.tool(tags={"modeling"}, annotations={"readOnlyHint": False, "destructiveHint": True})
+@mcp_handler(scope="tool")
+def weld_parts(
+    main_part_guid: Annotated[str, Field(description="GUID of the main part the selected parts are welded to (e.g. from `get_elements_properties`)")],
+    weld_type_above: Annotated[str | None, Field(description="Weld type above the line, as `get_elements_properties` reports it (e.g. 'fillet', 'none')")] = None,
+    weld_type_below: Annotated[str | None, Field(description="Weld type below the line (e.g. 'fillet', 'none')")] = None,
+    weld_prefix_above: Annotated[str | None, Field(description="Size prefix above the line (e.g. 'a' for throat thickness)")] = None,
+    weld_prefix_below: Annotated[str | None, Field(description="Size prefix below the line")] = None,
+    weld_size_above: Annotated[float | None, Field(description="Weld size above the line in mm", ge=0, allow_inf_nan=False)] = None,
+    weld_size_below: Annotated[float | None, Field(description="Weld size below the line in mm", ge=0, allow_inf_nan=False)] = None,
+    weld_length_above: Annotated[float | None, Field(description="Weld length above the line in mm, 0 for the full length", ge=0, allow_inf_nan=False)] = None,
+    weld_length_below: Annotated[float | None, Field(description="Weld length below the line in mm, 0 for the full length", ge=0, allow_inf_nan=False)] = None,
+    weld_edge_around: Annotated[Literal["edge", "around"] | None, Field(description="'around' for a weld all around the connected part")] = None,
+    weld_workshop_site: Annotated[Literal["workshop", "site"], Field(description="Where the welds are made, default workshop")] = "workshop",
+) -> ToolResult:
+    """
+    Welds each selected part to the main part.
+
+    Settings that are not given keep Tekla's defaults. A workshop weld makes Tekla merge the
+    assembly of the welded part into the assembly of the main part.
+    """
+    model = TeklaModel()
+    raw_main = model.get_object_by_guid(main_part_guid)
+    if raw_main is None:
+        raise ValueError(f"Main part {main_part_guid} not found in the model")
+    main = wrap_model_object(raw_main)
+    if not isinstance(main, TeklaPart):
+        raise ValueError(f"Main object {main_part_guid} is not a part")
+
+    # Every setting is checked before the first weld is made, then written on each weld before it is inserted
+    writes = weld_attribute_writes(
+        weld_type_above=weld_type_above,
+        weld_type_below=weld_type_below,
+        weld_prefix_above=weld_prefix_above,
+        weld_prefix_below=weld_prefix_below,
+        weld_size_above=weld_size_above,
+        weld_size_below=weld_size_below,
+        weld_length_above=weld_length_above,
+        weld_length_below=weld_length_below,
+        weld_edge_around=weld_edge_around,
+        weld_workshop_site=weld_workshop_site,
+    )
+    invalid = [f"{key}: {reason}" for key, _, _, reason in writes if reason is not None]
+    if invalid:
+        raise ValueError(f"Invalid weld settings - {'; '.join(invalid)}")
+
+    welded: list[dict[str, str]] = []
+    skipped: list[dict[str, str]] = []
+    seen_ids: set[int] = set()
+    for selected in wrap_model_objects(model.get_selected_objects()):
+        # A part reached twice is welded once
+        if selected.id in seen_ids:
+            continue
+        seen_ids.add(selected.id)
+        if not isinstance(selected, TeklaPart):
+            skipped.append({"guid": selected.guid, "reason": "not_a_part"})
+            continue
+        if selected.id == main.id:
+            skipped.append({"guid": selected.guid, "reason": "is_main_part"})
+            continue
+
+        weld = Weld()
+        weld.MainObject = main.model_object
+        weld.SecondaryObject = selected.model_object
+        # The workshop or site flag has to be set before the insert, as it decides whether Tekla combines the assemblies
+        for _, attribute, value, _ in writes:
+            setattr(weld, attribute, value)
+        try:
+            inserted = weld.Insert()
+        except Exception:
+            logger.exception("Welding %s to %s raised", selected.guid, main.guid)
+            inserted = False
+        if inserted:
+            welded.append(_weld_part_summary(selected))
+        else:
+            skipped.append({"guid": selected.guid, "reason": "insert_failed"})
+
+    commit_success: bool | None = None
+    if welded:
+        commit_success = model.commit_changes()
+        if not commit_success:
+            logger.error("commit_changes() failed after welding %d parts", len(welded))
+    if welded and commit_success is False:
+        status = "error"
+    elif welded and skipped:
+        status = "partial"
+    elif welded:
+        status = "success"
+    else:
+        status = "warning"
+
+    logger.info("Welded %d parts to %s as %s welds, skipped %d", len(welded), main.guid, weld_workshop_site, len(skipped))
+    result: dict[str, Any] = {
+        "status": status,
+        "main_part": _weld_part_summary(main),
+        "welded_count": len(welded),
+        "welded": welded,
+        "skipped": skipped,
+    }
+    if commit_success is not None:
+        result["commit_success"] = commit_success
+        if not commit_success:
+            # The welds exist in the model, a retry would make them a second time
+            result["message"] = f"The {len(welded)} welds were made but the commit failed, check the model before welding again"
     return ToolResult(structured_content=result)
 
 

@@ -1219,6 +1219,82 @@ def _weld_type_name(weld_type: Any) -> str:
     return str(weld_type).removeprefix("WELD_TYPE_").lower()
 
 
+def resolve_weld_type(type_name: str) -> Any:
+    """
+    Resolve a weld type name to the Tekla weld type enum member.
+
+    Args:
+        type_name: Name as `get_properties` returns it, e.g. 'fillet' or 'none'
+
+    Returns:
+        The `BaseWeld.WeldTypeEnum` member, or None if the name is unknown
+    """
+    # Two enum members lack the 'WELD_TYPE_' prefix, and a None check is needed because the 'none' member may be falsy
+    weld_type = getattr(BaseWeld.WeldTypeEnum, f"WELD_TYPE_{type_name.upper()}", None)
+    if weld_type is None:
+        weld_type = getattr(BaseWeld.WeldTypeEnum, type_name.upper(), None)
+    return weld_type
+
+
+def weld_attribute_writes(
+    weld_type_above: str | None = None,
+    weld_type_below: str | None = None,
+    weld_prefix_above: str | None = None,
+    weld_prefix_below: str | None = None,
+    weld_size_above: float | None = None,
+    weld_size_below: float | None = None,
+    weld_length_above: float | None = None,
+    weld_length_below: float | None = None,
+    weld_edge_around: str | None = None,
+    weld_workshop_site: str | None = None,
+) -> list[tuple[str, str, Any, str | None]]:
+    """
+    Translate the `weld_*` settings into the attributes to write on a Tekla weld.
+
+    Only the settings that are given are returned. Used both to write them on an
+    inserted weld and on a weld that is not inserted yet.
+
+    Args:
+        weld_type_above: Weld type above the line, a name `get_properties` returns (e.g. 'fillet', 'none')
+        weld_type_below: Weld type below the line
+        weld_prefix_above: Size prefix above the line (e.g. 'a' for throat thickness)
+        weld_prefix_below: Size prefix below the line
+        weld_size_above: Weld size above the line in mm
+        weld_size_below: Weld size below the line in mm
+        weld_length_above: Weld length above the line in mm, 0 for the full length
+        weld_length_below: Weld length below the line in mm, 0 for the full length
+        weld_edge_around: 'around' for a weld all around the connected part, otherwise 'edge'
+        weld_workshop_site: Where the weld is made, 'workshop' or 'site'
+
+    Returns:
+        Tuples of (property name, Tekla attribute, value to write, error text if the value is invalid)
+    """
+    writes: list[tuple[str, str, Any, str | None]] = []
+    for key, attr, type_name in (("weld_type_above", "TypeAbove", weld_type_above), ("weld_type_below", "TypeBelow", weld_type_below)):
+        if type_name is not None:
+            weld_type = resolve_weld_type(type_name)
+            writes.append((key, attr, weld_type, None if weld_type is not None else f"Unknown weld type '{type_name}'"))
+    for key, attr, prefix in (("weld_prefix_above", "PrefixAboveLine", weld_prefix_above), ("weld_prefix_below", "PrefixBelowLine", weld_prefix_below)):
+        if prefix is not None:
+            writes.append((key, attr, prefix, None))
+    for key, attr, number in (
+        ("weld_size_above", "SizeAbove", weld_size_above),
+        ("weld_size_below", "SizeBelow", weld_size_below),
+        ("weld_length_above", "LengthAbove", weld_length_above),
+        ("weld_length_below", "LengthBelow", weld_length_below),
+    ):
+        if number is not None:
+            reason = None if math.isfinite(number) and number >= 0 else f"Must be a finite number >= 0, got {number}"
+            writes.append((key, attr, None if reason else float(number), reason))
+    if weld_edge_around is not None:
+        reason = None if weld_edge_around in ("edge", "around") else f"Must be 'edge' or 'around', got '{weld_edge_around}'"
+        writes.append(("weld_edge_around", "AroundWeld", weld_edge_around == "around", reason))
+    if weld_workshop_site is not None:
+        reason = None if weld_workshop_site in ("workshop", "site") else f"Must be 'workshop' or 'site', got '{weld_workshop_site}'"
+        writes.append(("weld_workshop_site", "ShopWeld", weld_workshop_site == "workshop", reason))
+    return writes
+
+
 class TeklaWeld(TeklaModelObject):
     """
     A wrapper class around the Tekla Structures weld objects (`Weld` and `PolygonWeld`).
@@ -1373,33 +1449,18 @@ class TeklaWeld(TeklaModelObject):
         }
         errors: list[dict[str, str]] = []
 
-        # (property name, Tekla attribute, value to write or None when not given, error text if the value is invalid)
-        writes: list[tuple[str, str, Any, str | None]] = []
-        for key, attr, type_name in (("weld_type_above", "TypeAbove", weld_type_above), ("weld_type_below", "TypeBelow", weld_type_below)):
-            if type_name is not None:
-                # Two enum members lack the 'WELD_TYPE_' prefix, and a None check is needed because the 'none' member may be falsy
-                weld_type = getattr(BaseWeld.WeldTypeEnum, f"WELD_TYPE_{type_name.upper()}", None)
-                if weld_type is None:
-                    weld_type = getattr(BaseWeld.WeldTypeEnum, type_name.upper(), None)
-                writes.append((key, attr, weld_type, None if weld_type is not None else f"Unknown weld type '{type_name}'"))
-        for key, attr, prefix in (("weld_prefix_above", "PrefixAboveLine", weld_prefix_above), ("weld_prefix_below", "PrefixBelowLine", weld_prefix_below)):
-            if prefix is not None:
-                writes.append((key, attr, prefix, None))
-        for key, attr, number in (
-            ("weld_size_above", "SizeAbove", weld_size_above),
-            ("weld_size_below", "SizeBelow", weld_size_below),
-            ("weld_length_above", "LengthAbove", weld_length_above),
-            ("weld_length_below", "LengthBelow", weld_length_below),
-        ):
-            if number is not None:
-                reason = None if math.isfinite(number) and number >= 0 else f"Must be a finite number >= 0, got {number}"
-                writes.append((key, attr, None if reason else float(number), reason))
-        if weld_edge_around is not None:
-            reason = None if weld_edge_around in ("edge", "around") else f"Must be 'edge' or 'around', got '{weld_edge_around}'"
-            writes.append(("weld_edge_around", "AroundWeld", weld_edge_around == "around", reason))
-        if weld_workshop_site is not None:
-            reason = None if weld_workshop_site in ("workshop", "site") else f"Must be 'workshop' or 'site', got '{weld_workshop_site}'"
-            writes.append(("weld_workshop_site", "ShopWeld", weld_workshop_site == "workshop", reason))
+        writes = weld_attribute_writes(
+            weld_type_above=weld_type_above,
+            weld_type_below=weld_type_below,
+            weld_prefix_above=weld_prefix_above,
+            weld_prefix_below=weld_prefix_below,
+            weld_size_above=weld_size_above,
+            weld_size_below=weld_size_below,
+            weld_length_above=weld_length_above,
+            weld_length_below=weld_length_below,
+            weld_edge_around=weld_edge_around,
+            weld_workshop_site=weld_workshop_site,
+        )
 
         for key, attr, value, reason in writes:
             if reason is None:
