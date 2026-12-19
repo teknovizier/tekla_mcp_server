@@ -22,7 +22,7 @@ from tekla_mcp_server.providers.modeling_provider import (
     weld_parts,
 )
 from tekla_mcp_server.providers.selection_provider import select_elements_by_guid
-from tekla_mcp_server.models import BeamInput, ColumnInput, ContourPointInsert, ContourPointMove, DisplacementInput, FilterCondition, PanelInput, SlabInput, PointInput, PositionInput
+from tekla_mcp_server.models import BeamInput, ColumnInput, ContourPointInsert, ContourPointMove, DisplacementInput, FilterCondition, PanelInput, SlabInput, PointInput, PositionInput, WeldProperties
 from tekla_mcp_server.tekla.filter_builder import build_filter_expression
 from tekla_mcp_server.tekla.wrappers.model import TeklaModel
 from tekla_mcp_server.tekla.wrappers.model_object import resolve_weld_type, wrap_model_object, TeklaAssembly
@@ -1458,11 +1458,11 @@ def test_weld_parts_unknown_main_part_is_an_error():
 
 
 def test_weld_parts_site_option_makes_site_welds():
-    """With `weld_workshop_site="site"` the welds are site welds."""
+    """With `workshop_site="site"` the welds are site welds."""
     main_guid, other_guid = _place_welding_beams(2)
     select_elements_by_guid(guids=[other_guid])
 
-    result = weld_parts(main_part_guid=main_guid, weld_workshop_site="site").structured_content
+    result = weld_parts(main_part_guid=main_guid, weld=WeldProperties(workshop_site="site")).structured_content
 
     assert result["status"] == "success"
     assert [weld.ShopWeld for weld in _welds_of(other_guid)] == [False]
@@ -1477,12 +1477,7 @@ def test_weld_parts_applies_weld_settings():
 
     result = weld_parts(
         main_part_guid=main_guid,
-        weld_type_above="fillet",
-        weld_type_below="none",
-        weld_prefix_above="a",
-        weld_size_above=4.0,
-        weld_length_above=150.0,
-        weld_edge_around="edge",
+        weld=WeldProperties(type_above="fillet", type_below="none", prefix_above="a", size_above=4.0, length_above=150.0, edge_around="edge"),
     ).structured_content
 
     assert result["status"] == "success"
@@ -1504,7 +1499,7 @@ def test_weld_parts_unknown_weld_type_makes_no_weld():
     main_guid, other_guid = _place_welding_beams(2)
     select_elements_by_guid(guids=[other_guid])
 
-    result = weld_parts(main_part_guid=main_guid, weld_type_above="no_such_type").structured_content
+    result = weld_parts(main_part_guid=main_guid, weld=WeldProperties(type_above="no_such_type")).structured_content
 
     assert result["status"] == "error"
     assert _welds_of(other_guid) == []
@@ -1529,7 +1524,8 @@ def _weld_selected_beams(secondary_count: int, **settings) -> tuple[dict, str, l
     """Place a main beam and `secondary_count` beams, weld the secondaries to it, and return the result, the main GUID and the secondary GUIDs."""
     main_guid, *secondary_guids = _place_welding_beams(secondary_count + 1)
     select_elements_by_guid(guids=secondary_guids)
-    return weld_parts(main_part_guid=main_guid, **settings).structured_content, main_guid, secondary_guids
+    weld = WeldProperties(**{key.removeprefix("weld_"): value for key, value in settings.items()})
+    return weld_parts(main_part_guid=main_guid, weld=weld).structured_content, main_guid, secondary_guids
 
 
 @pytest.mark.parametrize("side", ["above", "below"])
@@ -1628,16 +1624,6 @@ def test_weld_parts_accepts_all_settings_on_both_sides_at_once():
     assert weld.ShopWeld is False
 
 
-@pytest.mark.parametrize("settings", [{"weld_size_above": -1.0}, {"weld_length_below": -5.0}, {"weld_size_below": float("nan")}, {"weld_length_above": float("inf")}])
-def test_weld_parts_rejects_invalid_numbers_before_any_weld(settings):
-    """A negative or non-finite number is an error that names the setting, and no weld is made."""
-    result, _, (guid,) = _weld_selected_beams(1, **settings)
-
-    assert result["status"] == "error", result
-    assert next(iter(settings)) in result["message"]
-    assert _welds_of(guid) == []
-
-
 @pytest.mark.parametrize("settings", [{"weld_type_above": "no_such_type"}, {"weld_type_below": "no_such_type"}, {"weld_type_above": "fillet", "weld_type_below": "bogus"}])
 def test_weld_parts_rejects_unknown_weld_types_before_any_weld(settings):
     """An unknown type on either side stops the call, even when the other side is valid, and no weld is made."""
@@ -1699,7 +1685,7 @@ def test_weld_parts_site_weld_leaves_the_assembly_of_a_welded_part_alone():
     cast_assembly = _assembly_id(cast_main_guid)
     select_elements_by_guid(guids=[cast_secondary_guid])
 
-    result = weld_parts(main_part_guid=target_guid, weld_workshop_site="site").structured_content
+    result = weld_parts(main_part_guid=target_guid, weld=WeldProperties(workshop_site="site")).structured_content
 
     assert result["status"] == "success", result
     assert _assembly_id(cast_main_guid) == _assembly_id(cast_secondary_guid) == cast_assembly

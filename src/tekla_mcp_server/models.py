@@ -974,6 +974,60 @@ class NumberingSeries(BaseModel):
     start_number: int = Field(description="The start number in numbering")
 
 
+class WeldProperties(BaseModel):
+    """
+    Settings of a weld, only welds take them. A setting that is not given is left as it is, or at Tekla's default for a new weld.
+    """
+
+    # A misspelled or old flat name must fail loudly, not be dropped
+    model_config = ConfigDict(extra="forbid")
+
+    type_above: str | None = Field(default=None, description="Weld type above the line, as `get_elements_properties` reports it (e.g. 'fillet', 'none')")
+    type_below: str | None = Field(default=None, description="Weld type below the line (e.g. 'fillet', 'none')")
+    prefix_above: str | None = Field(default=None, description="Size prefix above the line (e.g. 'a' for throat thickness)")
+    prefix_below: str | None = Field(default=None, description="Size prefix below the line")
+    size_above: float | None = Field(default=None, ge=0, allow_inf_nan=False, description="Weld size above the line in mm")
+    size_below: float | None = Field(default=None, ge=0, allow_inf_nan=False, description="Weld size below the line in mm")
+    length_above: float | None = Field(default=None, ge=0, allow_inf_nan=False, description="Weld length above the line in mm, 0 for the full length")
+    length_below: float | None = Field(default=None, ge=0, allow_inf_nan=False, description="Weld length below the line in mm, 0 for the full length")
+    edge_around: Literal["edge", "around"] | None = Field(default=None, description="'around' for a weld all around the connected part")
+    workshop_site: Literal["workshop", "site"] | None = Field(default=None, description="Where the weld is made")
+
+    def to_kwargs(self) -> dict[str, Any]:
+        """
+        Return the settings under the flat `weld_*` names the Tekla wrappers take.
+
+        Returns:
+            Every setting, None for the ones not given
+        """
+        return {f"weld_{key}": value for key, value in self.model_dump().items()}
+
+
+class BoltProperties(BaseModel):
+    """
+    Settings of a bolt group, only bolt groups take them. A setting that is not given is left as it is.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    standard: str | None = Field(default=None, description="Bolt standard from the bolt catalog (e.g. '7990')")
+    size: float | None = Field(default=None, gt=0, allow_inf_nan=False, description="Bolt diameter in mm, must exist for the bolt standard in the catalog")
+    cut_length: float | None = Field(default=None, ge=0, allow_inf_nan=False, description="Cut length in mm, how far the bolt reaches to find the parts it connects")
+    extra_length: float | None = Field(default=None, ge=0, allow_inf_nan=False, description="Extra length in mm added to the calculated bolt length")
+    tolerance: float | None = Field(default=None, ge=0, allow_inf_nan=False, description="Hole tolerance in mm")
+    # Named `type_` in Python so it does not shadow the builtin, the name on the wire stays `type`
+    type_: Literal["site", "workshop"] | None = Field(default=None, alias="type", description="Where the bolts are fitted")
+
+    def to_kwargs(self) -> dict[str, Any]:
+        """
+        Return the settings under the flat `bolt_*` names the Tekla wrappers take.
+
+        Returns:
+            Every setting, None for the ones not given
+        """
+        return {f"bolt_{key.rstrip('_')}": value for key, value in self.model_dump().items()}
+
+
 class ReportProperty(BaseModel):
     """
     Represents key properties of a global report property in Tekla.

@@ -15,6 +15,7 @@ from pydantic import Field
 
 from tekla_mcp_server.config import get_tolerance
 from tekla_mcp_server.init import logger
+from tekla_mcp_server.models import BoltProperties, WeldProperties
 from tekla_mcp_server.uda import Uda
 from tekla_mcp_server.utils import flag_empty_scope, mcp_handler
 from tekla_mcp_server.tekla.wrappers.model import TeklaModel
@@ -276,35 +277,21 @@ def set_elements_properties(
             description="Dictionary of user-defined attribute names (up to 19 characters) and values. Pass numbers for number UDAs and strings for text UDAs. An option list UDA takes the 0-based index of its entry"
         ),
     ] = {},
-    bolt_standard: Annotated[str | None, Field(description="Bolts only: bolt standard from the bolt catalog (e.g. '7990')")] = None,
-    bolt_size: Annotated[float | None, Field(description="Bolts only: bolt diameter in mm, must exist for the bolt standard in the catalog")] = None,
-    bolt_cut_length: Annotated[float | None, Field(description="Bolts only: cut length in mm, how far the bolt reaches to find the parts it connects", ge=0)] = None,
-    bolt_extra_length: Annotated[float | None, Field(description="Bolts only: extra length in mm added to the calculated bolt length", ge=0)] = None,
-    bolt_tolerance: Annotated[float | None, Field(description="Bolts only: hole tolerance in mm", ge=0)] = None,
-    bolt_type: Annotated[Literal["site", "workshop"] | None, Field(description="Bolts only: where the bolts are fitted")] = None,
-    weld_type_above: Annotated[str | None, Field(description="Welds only: weld type above the line, as `get_elements_properties` reports it (e.g. 'fillet', 'none')")] = None,
-    weld_type_below: Annotated[str | None, Field(description="Welds only: weld type below the line (e.g. 'fillet', 'none')")] = None,
-    weld_prefix_above: Annotated[str | None, Field(description="Welds only: size prefix above the line (e.g. 'a' for throat thickness)")] = None,
-    weld_prefix_below: Annotated[str | None, Field(description="Welds only: size prefix below the line")] = None,
-    weld_size_above: Annotated[float | None, Field(description="Welds only: weld size above the line in mm", ge=0)] = None,
-    weld_size_below: Annotated[float | None, Field(description="Welds only: weld size below the line in mm", ge=0)] = None,
-    weld_length_above: Annotated[float | None, Field(description="Welds only: weld length above the line in mm, 0 for the full length", ge=0)] = None,
-    weld_length_below: Annotated[float | None, Field(description="Welds only: weld length below the line in mm, 0 for the full length", ge=0)] = None,
-    weld_edge_around: Annotated[Literal["edge", "around"] | None, Field(description="Welds only: 'around' for a weld all around the connected part")] = None,
-    weld_workshop_site: Annotated[Literal["workshop", "site"] | None, Field(description="Welds only: where the weld is made")] = None,
+    bolt: Annotated[BoltProperties | None, Field(description="Bolts only: bolt settings. The standard and size are checked against the bolt catalog")] = None,
+    weld: Annotated[WeldProperties | None, Field(description="Welds only: weld settings")] = None,
 ) -> ToolResult:
     """
     Sets properties and user-defined attributes (UDAs) on selected Tekla elements (assemblies, parts, bolts or welds).
 
     Assemblies do not have `profile`, `material`, `finish`, `tekla_class`, `part_prefix`, `part_start_number`.
     These properties will only affect parts, not assemblies.
-    Bolt groups accept only the `bolt_*` properties, `phase` and `user_properties`. The bolt length itself is
-    calculated by Tekla from the connected parts, so change it with `bolt_extra_length`. The standard and size
+    Bolt groups accept only `bolt`, `phase` and `user_properties`. The bolt length itself is
+    calculated by Tekla from the connected parts, so change it with `bolt.extra_length`. The standard and size
     are checked against the bolt catalog, because Tekla silently accepts combinations that do not exist.
-    Welds accept only the `weld_*` properties, `phase` and `user_properties`. Use the same names and values
-    `get_elements_properties` returns for welds.
+    Welds accept only `weld`, `phase` and `user_properties`. Use the same values `get_elements_properties`
+    returns for welds, under the names it returns without the `weld_` prefix.
     A given property that does not apply to a selected object type is left out for that type and listed in
-    `ignored_parameters` with the types it was ignored for.
+    `ignored_parameters` with the types it was ignored for. A `bolt` or `weld` setting is listed as `bolt_*` or `weld_*`.
     UDA names are limited to 19 characters and text values to 255 (Tekla 2026). Tekla keeps text in
     the Windows code page of the machine, so characters outside it are refused. A UDA that Tekla would not store as given
     is reported in `property_errors` and keeps its previous value.
@@ -312,13 +299,20 @@ def set_elements_properties(
     An option list UDA takes the 0-based index of its entry as an integer, its label would be stored as text and show blank.
     """
     selected_objects = TeklaModel().get_selected_objects()
-    bolt_values_given = any(v is not None for v in (bolt_standard, bolt_size))
+    # The wrappers take the settings under flat `bolt_*` and `weld_*` names
+    bolt_settings = (bolt or BoltProperties()).to_kwargs()
+    weld_settings = (weld or WeldProperties()).to_kwargs()
+    bolt_values_given = any(v is not None for v in (bolt_settings["bolt_standard"], bolt_settings["bolt_size"]))
     # Read once per call, only when a catalog check is needed
     bolt_catalog = get_all_bolt_items() if bolt_values_given else []
     warnings: list[str] = []
     if bolt_values_given and not bolt_catalog:
         logger.warning("set_elements_properties: bolt catalog unavailable, bolt standard/size are not validated")
         warnings.append("The bolt catalog could not be read, so `bolt_standard` and `bolt_size` were set without checking them")
+    # An empty object is a silent no-op, so say so
+    for group_name, group, settings in (("bolt", bolt, bolt_settings), ("weld", weld, weld_settings)):
+        if group is not None and all(value is None for value in settings.values()):
+            warnings.append(f"`{group_name}` was given without any setting, so nothing was set from it")
     given_parameters = {
         key
         for key, value in {
@@ -331,22 +325,8 @@ def set_elements_properties(
             "part_start_number": part_start_number,
             "assembly_prefix": assembly_prefix,
             "assembly_start_number": assembly_start_number,
-            "bolt_standard": bolt_standard,
-            "bolt_size": bolt_size,
-            "bolt_cut_length": bolt_cut_length,
-            "bolt_extra_length": bolt_extra_length,
-            "bolt_tolerance": bolt_tolerance,
-            "bolt_type": bolt_type,
-            "weld_type_above": weld_type_above,
-            "weld_type_below": weld_type_below,
-            "weld_prefix_above": weld_prefix_above,
-            "weld_prefix_below": weld_prefix_below,
-            "weld_size_above": weld_size_above,
-            "weld_size_below": weld_size_below,
-            "weld_length_above": weld_length_above,
-            "weld_length_below": weld_length_below,
-            "weld_edge_around": weld_edge_around,
-            "weld_workshop_site": weld_workshop_site,
+            **bolt_settings,
+            **weld_settings,
         }.items()
         if value is not None
     }
@@ -396,28 +376,14 @@ def set_elements_properties(
         try:
             if isinstance(selected_object, TeklaBoltGroup):
                 changes = selected_object.set_properties(
-                    bolt_standard=bolt_standard,
-                    bolt_size=bolt_size,
-                    bolt_cut_length=bolt_cut_length,
-                    bolt_extra_length=bolt_extra_length,
-                    bolt_tolerance=bolt_tolerance,
-                    bolt_type=bolt_type,
+                    **bolt_settings,
                     phase=phase,
                     user_properties=user_properties,
                     bolt_catalog=bolt_catalog,
                 )
             elif isinstance(selected_object, TeklaWeld):
                 changes = selected_object.set_properties(
-                    weld_type_above=weld_type_above,
-                    weld_type_below=weld_type_below,
-                    weld_prefix_above=weld_prefix_above,
-                    weld_prefix_below=weld_prefix_below,
-                    weld_size_above=weld_size_above,
-                    weld_size_below=weld_size_below,
-                    weld_length_above=weld_length_above,
-                    weld_length_below=weld_length_below,
-                    weld_edge_around=weld_edge_around,
-                    weld_workshop_site=weld_workshop_site,
+                    **weld_settings,
                     phase=phase,
                     user_properties=user_properties,
                 )

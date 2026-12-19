@@ -7,6 +7,7 @@ selected objects are mocked, so no running Tekla model is needed.
 """
 
 import importlib
+import inspect
 import os
 from collections.abc import Iterator
 from typing import Any
@@ -17,6 +18,7 @@ import pytest
 if os.getenv("CI") == "true":
     pytest.skip("Skipping all tests (Tekla not available in CI)", allow_module_level=True)
 
+from tekla_mcp_server.models import BoltProperties, WeldProperties
 from tekla_mcp_server.uda import Uda
 from tekla_mcp_server.tekla.wrappers.model_object import TeklaAssembly, TeklaBoltGroup, TeklaBooleanPart, TeklaPart, TeklaReferenceModelObject, TeklaReinforcement, TeklaWeld
 
@@ -122,7 +124,7 @@ class TestSetElementsPropertiesFailures:
         bolt = _obj(TeklaBoltGroup, "B", set_properties=MagicMock(return_value={"bolt_size": 1, "bolt_tolerance": 1}))
 
         with patch.object(pp, "get_all_bolt_items", return_value=catalog):
-            result = _run(pp.set_elements_properties, [bolt], bolt_size=16.0, bolt_tolerance=3.0)
+            result = _run(pp.set_elements_properties, [bolt], bolt=BoltProperties(size=16.0, tolerance=3.0))
 
         kwargs = bolt.set_properties.call_args.kwargs
         assert kwargs["bolt_size"] == 16.0
@@ -136,7 +138,7 @@ class TestSetElementsPropertiesFailures:
         bolt = _obj(TeklaBoltGroup, "B", set_properties=MagicMock(return_value={"bolt_tolerance": 1}))
 
         with patch.object(pp, "get_all_bolt_items") as catalog:
-            _run(pp.set_elements_properties, [bolt], bolt_tolerance=3.0)
+            _run(pp.set_elements_properties, [bolt], bolt=BoltProperties(tolerance=3.0))
 
         catalog.assert_not_called()
 
@@ -358,7 +360,7 @@ class TestIgnoredParameters:
     def test_unreadable_bolt_catalog_is_a_warning(self, model):
         bolt = _obj(TeklaBoltGroup, "B", set_properties=MagicMock(return_value={"bolt_size": 1, "errors": []}))
         with patch.object(pp, "get_all_bolt_items", return_value=[]):
-            result = _run(pp.set_elements_properties, [bolt], bolt_size=20.0)
+            result = _run(pp.set_elements_properties, [bolt], bolt=BoltProperties(size=20.0))
         assert result["warnings"] == ["The bolt catalog could not be read, so `bolt_standard` and `bolt_size` were set without checking them"]
 
 
@@ -478,3 +480,17 @@ class TestCutPartsReadFailures:
         (entry,) = result["parts_with_cuts"]
         assert (entry["part_guid"], entry["name"], entry["profile"], entry["cut_count"]) == ("READABLE", None, "200*200", 1)
         assert [cut["guid"] for cut in entry["cuts"]] == ["F2"]
+
+
+@pytest.mark.parametrize("model, wrapper", [(WeldProperties, TeklaWeld), (BoltProperties, TeklaBoltGroup)])
+def test_to_kwargs_names_are_the_wrapper_parameters(model, wrapper):
+    """Every flat name `to_kwargs()` gives is a parameter of `set_properties`, so a renamed field cannot slip through."""
+    parameters = set(inspect.signature(wrapper.set_properties).parameters)
+    assert set(model().to_kwargs()) <= parameters
+
+
+@pytest.mark.parametrize("name, kwargs", [("bolt", {"bolt": BoltProperties()}), ("weld", {"weld": WeldProperties()})])
+def test_empty_bolt_or_weld_object_is_reported_not_silent(model, name, kwargs):
+    bolt = _obj(TeklaBoltGroup, "B", set_properties=MagicMock(return_value={"errors": []}))
+    result = _run(pp.set_elements_properties, [bolt], **kwargs)
+    assert result["warnings"] == [f"`{name}` was given without any setting, so nothing was set from it"]

@@ -16,6 +16,8 @@ from tekla_mcp_server.models import (
     FilterCondition,
     FilterGroup,
     BaseComponent,
+    BoltProperties,
+    WeldProperties,
     ReportProperty,
     PartSnapshot,
     AssemblySnapshot,
@@ -1285,3 +1287,64 @@ class TestFilterValueLimits:
     )
     def test_accepted(self, condition):
         FilterCondition(**condition)
+
+
+class TestWeldAndBoltProperties:
+    def test_nothing_given_means_every_setting_is_none(self):
+        assert set(WeldProperties().to_kwargs().values()) == {None}
+        assert set(BoltProperties().to_kwargs().values()) == {None}
+
+    def test_to_kwargs_uses_the_flat_names_of_the_wrappers(self):
+        weld = WeldProperties(type_above="fillet", size_above=5.0, workshop_site="site").to_kwargs()
+        bolt = BoltProperties(standard="7990", size=16.0, type="workshop").to_kwargs()
+
+        assert set(weld) == {f"weld_{name}" for name in WeldProperties.model_fields}
+        assert (weld["weld_type_above"], weld["weld_size_above"], weld["weld_workshop_site"]) == ("fillet", 5.0, "site")
+        assert set(bolt) == {f"bolt_{name.rstrip('_')}" for name in BoltProperties.model_fields}
+        assert (bolt["bolt_standard"], bolt["bolt_size"], bolt["bolt_type"]) == ("7990", 16.0, "workshop")
+
+    @pytest.mark.parametrize(
+        "settings", [{"size_above": -1.0}, {"length_below": -5.0}, {"size_below": float("nan")}, {"length_above": float("inf")}, {"edge_around": "corner"}, {"workshop_site": "yard"}]
+    )
+    def test_weld_rejects_invalid_values(self, settings):
+        with pytest.raises(ValidationError):
+            WeldProperties(**settings)
+
+    @pytest.mark.parametrize(
+        "settings",
+        [
+            {"cut_length": -1.0},
+            {"extra_length": -1.0},
+            {"tolerance": -0.5},
+            {"size": 0.0},
+            {"size": -16.0},
+            {"size": float("nan")},
+            {"tolerance": float("inf")},
+            {"cut_length": float("nan")},
+            {"extra_length": float("inf")},
+            {"type": "yard"},
+        ],
+    )
+    def test_bolt_rejects_invalid_values(self, settings):
+        with pytest.raises(ValidationError):
+            BoltProperties(**settings)
+
+    @pytest.mark.parametrize("model, name", [(WeldProperties, "weld_size_above"), (BoltProperties, "bolt_size")])
+    def test_a_misspelled_or_old_flat_name_is_an_error_not_ignored(self, model, name):
+        with pytest.raises(ValidationError):
+            model(**{name: 1.0})
+
+    def test_bolt_type_is_given_as_type_and_not_as_the_python_name(self):
+        assert BoltProperties(type="site").type_ == "site"
+        assert "type" in BoltProperties.model_json_schema()["properties"]
+        with pytest.raises(ValidationError):
+            BoltProperties(type_="site")
+
+    @pytest.mark.parametrize("model", [WeldProperties, BoltProperties])
+    def test_json_schema_describes_every_setting_for_mcp_clients(self, model):
+        schema = model.model_json_schema()
+
+        assert schema["additionalProperties"] is False
+        assert all(prop.get("description") for prop in schema["properties"].values())
+        # Nothing is required, so a client may give only the settings it wants
+        assert "required" not in schema

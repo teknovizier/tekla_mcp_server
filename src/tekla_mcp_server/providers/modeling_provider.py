@@ -21,6 +21,7 @@ from tekla_mcp_server.models import (
     DisplacementInput,
     PanelInput,
     SlabInput,
+    WeldProperties,
     BeamType,
     PlacementResult,
     BatchPlacementResult,
@@ -1026,16 +1027,9 @@ def _weld_part_summary(part: TeklaPart) -> dict[str, str]:
 @mcp_handler(scope="tool")
 def weld_parts(
     main_part_guid: Annotated[str, Field(description="GUID of the main part the selected parts are welded to (e.g. from `get_elements_properties`)")],
-    weld_type_above: Annotated[str | None, Field(description="Weld type above the line, as `get_elements_properties` reports it (e.g. 'fillet', 'none')")] = None,
-    weld_type_below: Annotated[str | None, Field(description="Weld type below the line (e.g. 'fillet', 'none')")] = None,
-    weld_prefix_above: Annotated[str | None, Field(description="Size prefix above the line (e.g. 'a' for throat thickness)")] = None,
-    weld_prefix_below: Annotated[str | None, Field(description="Size prefix below the line")] = None,
-    weld_size_above: Annotated[float | None, Field(description="Weld size above the line in mm", ge=0, allow_inf_nan=False)] = None,
-    weld_size_below: Annotated[float | None, Field(description="Weld size below the line in mm", ge=0, allow_inf_nan=False)] = None,
-    weld_length_above: Annotated[float | None, Field(description="Weld length above the line in mm, 0 for the full length", ge=0, allow_inf_nan=False)] = None,
-    weld_length_below: Annotated[float | None, Field(description="Weld length below the line in mm, 0 for the full length", ge=0, allow_inf_nan=False)] = None,
-    weld_edge_around: Annotated[Literal["edge", "around"] | None, Field(description="'around' for a weld all around the connected part")] = None,
-    weld_workshop_site: Annotated[Literal["workshop", "site"], Field(description="Where the welds are made, default workshop")] = "workshop",
+    weld: Annotated[
+        WeldProperties | None, Field(description="Weld settings for every weld made. `workshop_site` defaults to 'workshop', the other settings that are not given keep Tekla's defaults")
+    ] = None,
 ) -> ToolResult:
     """
     Welds each selected part to the main part.
@@ -1052,18 +1046,10 @@ def weld_parts(
         raise ValueError(f"Main object {main_part_guid} is not a part")
 
     # Every setting is checked before the first weld is made, then written on each weld before it is inserted
-    writes = weld_attribute_writes(
-        weld_type_above=weld_type_above,
-        weld_type_below=weld_type_below,
-        weld_prefix_above=weld_prefix_above,
-        weld_prefix_below=weld_prefix_below,
-        weld_size_above=weld_size_above,
-        weld_size_below=weld_size_below,
-        weld_length_above=weld_length_above,
-        weld_length_below=weld_length_below,
-        weld_edge_around=weld_edge_around,
-        weld_workshop_site=weld_workshop_site,
-    )
+    settings = (weld or WeldProperties()).to_kwargs()
+    # Only this tool defaults to workshop, in the model a missing value means 'leave as it is'
+    settings["weld_workshop_site"] = settings["weld_workshop_site"] or "workshop"
+    writes = weld_attribute_writes(**settings)
     invalid = [f"{key}: {reason}" for key, _, _, reason in writes if reason is not None]
     if invalid:
         raise ValueError(f"Invalid weld settings - {'; '.join(invalid)}")
@@ -1113,7 +1099,7 @@ def weld_parts(
     else:
         status = "warning"
 
-    logger.info("Welded %d parts to %s as %s welds, skipped %d", len(welded), main.guid, weld_workshop_site, len(skipped))
+    logger.info("Welded %d parts to %s as %s welds, skipped %d", len(welded), main.guid, settings["weld_workshop_site"], len(skipped))
     result: dict[str, Any] = {
         "status": status,
         "main_part": _weld_part_summary(main),

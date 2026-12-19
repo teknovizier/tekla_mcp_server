@@ -19,7 +19,7 @@ from tekla_mcp_server.providers.properties_provider import (
     get_elements_bounding_boxes,
     copy_properties_from_ifc,
 )
-from tekla_mcp_server.models import PointInput, SlabInput
+from tekla_mcp_server.models import BoltProperties, PointInput, SlabInput, WeldProperties
 from tekla_mcp_server.providers.modeling_provider import place_slabs
 from tekla_mcp_server.providers.selection_provider import select_related_elements, select_elements_by_guid
 from tekla_mcp_server.tekla.interop import to_array_list
@@ -1471,7 +1471,7 @@ def test_bolt_properties_are_read(bolt_weld_scene):
 
 def test_bolt_properties_are_written(bolt_weld_scene):
     TeklaModel.select_objects([bolt_weld_scene["bolt"]])
-    result = set_elements_properties(bolt_tolerance=2.5, bolt_cut_length=80, bolt_type="workshop", phase=1).structured_content
+    result = set_elements_properties(bolt=BoltProperties(tolerance=2.5, cut_length=80, type="workshop"), phase=1).structured_content
     assert (result["status"], result["property_errors"]) == ("success", [])
     TeklaModel.select_objects([bolt_weld_scene["bolt"]])
     row = _only(get_elements_properties().structured_content, "bolts")
@@ -1480,7 +1480,7 @@ def test_bolt_properties_are_written(bolt_weld_scene):
 
 def test_off_catalog_bolt_size_is_rejected_and_the_rest_saved(bolt_weld_scene):
     TeklaModel.select_objects([bolt_weld_scene["bolt"]])
-    result = set_elements_properties(bolt_size=777.0, bolt_tolerance=3.0).structured_content
+    result = set_elements_properties(bolt=BoltProperties(size=777.0, tolerance=3.0)).structured_content
     assert [e["property"] for element in result["property_errors"] for e in element["errors"]] == ["bolt_size"]
     TeklaModel.select_objects([bolt_weld_scene["bolt"]])
     row = _only(get_elements_properties().structured_content, "bolts")
@@ -1489,13 +1489,13 @@ def test_off_catalog_bolt_size_is_rejected_and_the_rest_saved(bolt_weld_scene):
 
 def test_part_parameter_on_a_bolt_is_listed_as_ignored(bolt_weld_scene):
     TeklaModel.select_objects([bolt_weld_scene["bolt"]])
-    result = set_elements_properties(name="MCP_TEST_IGNORED", bolt_tolerance=2.0).structured_content
+    result = set_elements_properties(name="MCP_TEST_IGNORED", bolt=BoltProperties(tolerance=2.0)).structured_content
     assert "name" in result["ignored_parameters"]
 
 
 def test_weld_properties_are_written_and_read(bolt_weld_scene):
     TeklaModel.select_objects([bolt_weld_scene["weld"]])
-    result = set_elements_properties(weld_size_above=8, weld_length_above=500, weld_workshop_site="site", weld_edge_around="around", phase=1).structured_content
+    result = set_elements_properties(weld=WeldProperties(size_above=8, length_above=500, workshop_site="site", edge_around="around"), phase=1).structured_content
     assert (result["status"], result["property_errors"]) == ("success", [])
     TeklaModel.select_objects([bolt_weld_scene["weld"]])
     row = _only(get_elements_properties().structured_content, "welds")
@@ -1504,7 +1504,7 @@ def test_weld_properties_are_written_and_read(bolt_weld_scene):
 
 def test_unknown_weld_type_is_rejected_and_the_rest_saved(bolt_weld_scene):
     TeklaModel.select_objects([bolt_weld_scene["weld"]])
-    result = set_elements_properties(weld_type_above="zigzag", weld_size_above=7).structured_content
+    result = set_elements_properties(weld=WeldProperties(type_above="zigzag", size_above=7)).structured_content
     assert [e["property"] for element in result["property_errors"] for e in element["errors"]] == ["weld_type_above"]
     TeklaModel.select_objects([bolt_weld_scene["weld"]])
     row = _only(get_elements_properties().structured_content, "welds")

@@ -6,12 +6,15 @@ skipped in CI environments where Tekla is not available. The model, the selectio
 the Tekla operations are mocked, so no running Tekla model is needed.
 """
 
+import asyncio
 import importlib
 import os
+from typing import Any
 from collections.abc import Iterator
 from unittest.mock import MagicMock, patch
 
 import pytest
+from fastmcp.exceptions import ValidationError
 
 if os.getenv("CI") == "true":
     pytest.skip("Skipping all tests (Tekla not available in CI)", allow_module_level=True)
@@ -437,7 +440,7 @@ def _weld_model(main_raw: MagicMock | None) -> tuple[MagicMock, MagicMock]:
     return model, weld_class
 
 
-def _run_weld(main: MagicMock | None, selected: list[MagicMock], weld_class: MagicMock, model: MagicMock, **kwargs) -> dict:
+def _run_weld(main: MagicMock | None, selected: list[MagicMock], weld_class: MagicMock, model: MagicMock, **kwargs: Any) -> dict:
     """Run `weld_parts` with the wrapped main part and selection patched in."""
     with (
         patch.object(mp, "TeklaModel", return_value=model),
@@ -532,7 +535,7 @@ def test_weld_parts_workshop_or_site(option, shop_weld):
     main, other = _weldable(1), _weldable(2)
     model, weld_class = _weld_model(MagicMock())
 
-    _run_weld(main, [other], weld_class, model, weld_workshop_site=option)
+    _run_weld(main, [other], weld_class, model, weld=mp.WeldProperties(workshop_site=option))
 
     assert weld_class.return_value.ShopWeld is shop_weld
 
@@ -553,7 +556,7 @@ def test_weld_parts_writes_the_settings_on_each_weld_before_the_insert():
     weld = weld_class.return_value
     weld.Insert.side_effect = lambda: at_insert.append((weld.SizeAbove, weld.PrefixAboveLine, weld.AroundWeld, weld.ShopWeld, weld.LengthBelow)) or True
 
-    result = _run_weld(main, [first, second], weld_class, model, weld_size_above=6.0, weld_prefix_above="a", weld_edge_around="around", weld_workshop_site="site", weld_length_below=0.0)
+    result = _run_weld(main, [first, second], weld_class, model, weld=mp.WeldProperties(size_above=6.0, prefix_above="a", edge_around="around", workshop_site="site", length_below=0.0))
 
     assert result["status"] == "success"
     assert at_insert == [(6.0, "a", True, False, 0.0)] * 2
@@ -564,16 +567,14 @@ def test_weld_parts_writes_the_settings_on_each_weld_before_the_insert():
     [
         ({"weld_type_above": "no_such_type"}, "weld_type_above"),
         ({"weld_type_above": "fillet", "weld_type_below": "bogus"}, "weld_type_below"),
-        ({"weld_size_above": -1.0}, "weld_size_above"),
-        ({"weld_length_below": float("nan")}, "weld_length_below"),
-        ({"weld_size_below": float("inf")}, "weld_size_below"),
     ],
 )
 def test_weld_parts_invalid_settings_stop_before_any_weld(settings, named):
     main, other = _weldable(1), _weldable(2)
     model, weld_class = _weld_model(MagicMock())
 
-    result = _run_weld(main, [other], weld_class, model, **settings)
+    weld = mp.WeldProperties(**{key.removeprefix("weld_"): value for key, value in settings.items()})
+    result = _run_weld(main, [other], weld_class, model, weld=weld)
 
     assert result["status"] == "error"
     assert named in result["message"]
@@ -597,3 +598,32 @@ def test_weld_parts_unnumbered_part_has_a_placeholder_position_and_is_still_weld
     assert result["status"] == "success"
     assert result["welded"][0]["position"] == "(?)"
     model.commit_changes.assert_called_once()
+
+
+def test_weld_parts_is_workshop_when_only_other_settings_are_given():
+    main, other = _weldable(1), _weldable(2)
+    model, weld_class = _weld_model(MagicMock())
+
+    _run_weld(main, [other], weld_class, model, weld=mp.WeldProperties(size_above=5.0))
+
+    assert weld_class.return_value.ShopWeld is True
+    assert weld_class.return_value.SizeAbove == 5.0
+
+
+@pytest.mark.parametrize("weld", [{"size_above": -1.0}, {"length_below": float("nan")}, {"size_below": float("inf")}, {"weld_size_above": 5.0}])
+def test_weld_parts_tool_call_rejects_invalid_weld_before_the_tool_runs(weld):
+    """Through the real tool call, an invalid number or an old flat name fails validation and no model is touched."""
+    tool = mp.modeling_provider._components["tool:weld_parts@"]
+    with patch.object(mp, "TeklaModel") as model_class, pytest.raises(ValidationError):
+        asyncio.run(tool.run({"main_part_guid": "main", "weld": weld}))
+    model_class.assert_not_called()
+
+
+@pytest.mark.parametrize("weld", [None, mp.WeldProperties(), mp.WeldProperties(workshop_site=None)])
+def test_weld_parts_is_workshop_when_workshop_site_is_omitted_or_null(weld):
+    main, other = _weldable(1), _weldable(2)
+    model, weld_class = _weld_model(MagicMock())
+
+    _run_weld(main, [other], weld_class, model, weld=weld)
+
+    assert weld_class.return_value.ShopWeld is True
