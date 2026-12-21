@@ -1590,7 +1590,8 @@ def test_weld_parts_welds_any_number_of_selected_parts_with_the_same_settings(se
     """The settings reach every weld whatever the number of selected parts."""
     result, main_guid, secondary_guids = _weld_selected_beams(secondary_count, weld_type_above="fillet", weld_size_above=5.0, weld_length_above=120.0)
 
-    assert result["status"] == "success", result
+    # The beams are stacked along Y, so the farther ones do not touch the main beam and are only warned about
+    assert result["status"] in ("success", "warning"), result
     assert result["welded_count"] == secondary_count
     for guid in secondary_guids:
         (weld,) = _welds_of(guid)
@@ -1690,3 +1691,21 @@ def test_weld_parts_site_weld_leaves_the_assembly_of_a_welded_part_alone():
     assert result["status"] == "success", result
     assert _assembly_id(cast_main_guid) == _assembly_id(cast_secondary_guid) == cast_assembly
     assert _assembly_id(target_guid) != cast_assembly
+
+
+def test_weld_parts_warns_about_a_part_that_does_not_reach_the_main_part():
+    """A weld to a part far from the main part is made anyway, as Tekla does, and reported in `warnings`."""
+    main_guid, near_guid = _place_welding_beams(2)
+    far_guid = place_beams(
+        beams=[BeamInput(start_point=PointInput(x=0, y=20000, z=0), end_point=PointInput(x=2000, y=20000, z=0), profile="300*600", material="C30/37", tekla_class=11, name="MCP_TEST_WELD_FAR")]
+    ).structured_content["results"][0]["guid"]
+
+    select_elements_by_guid(guids=[near_guid])
+    near = weld_parts(main_part_guid=main_guid).structured_content
+    assert near["status"] == "success" and "warnings" not in near
+
+    select_elements_by_guid(guids=[far_guid])
+    far = weld_parts(main_part_guid=main_guid).structured_content
+    assert far["status"] == "warning" and far["welded_count"] == 1
+    assert len(far["warnings"]) == 1 and far_guid in far["warnings"][0]
+    assert len(_welds_of(far_guid)) == 1

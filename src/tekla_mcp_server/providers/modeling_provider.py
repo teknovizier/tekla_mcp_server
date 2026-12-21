@@ -1005,6 +1005,10 @@ def delete_elements() -> ToolResult:
     return ToolResult(structured_content=result)
 
 
+# Gap in mm between the bounding boxes of two parts up to which a weld between them is not flagged
+_WELD_CONTACT_TOLERANCE = 10.0
+
+
 def _weld_part_summary(part: TeklaPart) -> dict[str, str]:
     """
     Describe a welded part so the result can be checked against the model.
@@ -1036,6 +1040,10 @@ def weld_parts(
 
     Settings that are not given keep Tekla's defaults. A workshop weld makes Tekla merge the
     assembly of the welded part into the assembly of the main part.
+
+    Tekla welds any two parts, even far apart, so a part whose bounding box does not reach the main
+    part is welded anyway and listed in `warnings`. Welding the same part again adds a second weld,
+    so call this once per part and never repeat it to retry.
     """
     model = TeklaModel()
     raw_main = model.get_object_by_guid(main_part_guid)
@@ -1056,7 +1064,9 @@ def weld_parts(
 
     welded: list[dict[str, str]] = []
     skipped: list[dict[str, str]] = []
+    warnings: list[str] = []
     seen_ids: set[int] = set()
+    main_box = main.bounding_box
     for selected in wrap_model_objects(model.get_selected_objects()):
         # A part reached twice is welded once
         if selected.id in seen_ids:
@@ -1082,6 +1092,10 @@ def weld_parts(
             inserted = False
         if inserted:
             welded.append(_weld_part_summary(selected))
+            # Touching parts always have overlapping boxes, so a gap between the boxes is a sure sign the weld joins nothing
+            selected_box = selected.bounding_box
+            if main_box is not None and selected_box is not None and not selected_box.overlaps(main_box, tol=_WELD_CONTACT_TOLERANCE):
+                warnings.append(f"Part {selected.guid} does not reach the main part, the weld was made anyway")
         else:
             skipped.append({"guid": selected.guid, "reason": "insert_failed"})
 
@@ -1094,6 +1108,8 @@ def weld_parts(
         status = "error"
     elif welded and skipped:
         status = "partial"
+    elif welded and warnings:
+        status = "warning"
     elif welded:
         status = "success"
     else:
@@ -1107,6 +1123,8 @@ def weld_parts(
         "welded": welded,
         "skipped": skipped,
     }
+    if warnings:
+        result["warnings"] = warnings
     if commit_success is not None:
         result["commit_success"] = commit_success
         if not commit_success:

@@ -1005,6 +1005,28 @@ def _segments_cross(a: np.ndarray, b: np.ndarray, c: np.ndarray, d: np.ndarray) 
     return any(abs(dist) < EPSILON and within(p, q, r) for dist, p, q, r in ((d1, c, d, a), (d2, c, d, b), (d3, a, b, c), (d4, a, b, d)))
 
 
+def _segments_properly_cross(a: np.ndarray, b: np.ndarray, c: np.ndarray, d: np.ndarray) -> bool:
+    """Tell whether the 2D segments ab and cd cross at a point inside both, touching does not count."""
+
+    def side(p: np.ndarray, q: np.ndarray, r: np.ndarray) -> float:
+        return float((q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0]))
+
+    return side(c, d, a) * side(c, d, b) < 0 and side(a, b, c) * side(a, b, d) < 0
+
+
+def _segments_overlap(a: np.ndarray, b: np.ndarray, c: np.ndarray, d: np.ndarray) -> bool:
+    """Tell whether the 2D segments ab and cd lie on one line and share a stretch longer than a point."""
+    ab = b - a
+    length = float(np.hypot(ab[0], ab[1]))
+    if length < EPSILON:
+        return False
+    # Distance of c and d from the line ab, then where they fall along it
+    if any(abs(float(ab[0] * (p[1] - a[1]) - ab[1] * (p[0] - a[0]))) / length >= EPSILON for p in (c, d)):
+        return False
+    t_c, t_d = float((c - a) @ ab) / length, float((d - a) @ ab) / length
+    return min(length, max(t_c, t_d)) - max(0.0, min(t_c, t_d)) > EPSILON
+
+
 def edited_contour(
     points: Sequence[Point3D],
     moves: Sequence[tuple[int, Point3D]],
@@ -1023,6 +1045,7 @@ def edited_contour(
     place keeps its source index, so the caller can keep what else belongs to it, such as a chamfer.
 
     Only what the edit changes is checked, so a plate that is already slightly off can still be edited.
+    Edges that already touched at a point before the edit may keep touching, but not cross or overlap.
     A changed point must stay within `flatness` of the plane of the current contour, as a plate is flat
     and Tekla would otherwise tilt it and move the other points too.
 
@@ -1088,11 +1111,31 @@ def edited_contour(
     # Crossing edges and zero area, judged on the plane of the current contour
     flat = np.array([[(np.array(p) - origin) @ axes[0], (np.array(p) - origin) @ axes[1]] for _, p in edited])
     n = len(flat)
+
+    def touching_pairs(ring: np.ndarray) -> set[frozenset[int]]:
+        # Pairs of edges, named by the index of their first point, that cross or touch in the current contour
+        m = len(ring)
+        return {
+            frozenset((a, b)) for a, b in itertools.combinations(range(m), 2) if not (b == a + 1 or (a == 0 and b == m - 1)) and _segments_cross(ring[a], ring[(a + 1) % m], ring[b], ring[(b + 1) % m])
+        }
+
+    before = touching_pairs(np.array([[(np.array(p) - origin) @ axes[0], (np.array(p) - origin) @ axes[1]] for p in points]))
+
+    def edge_id(k: int) -> int | None:
+        # The current edge an edited edge still is, None for an edge the edit creates (an insert or the gap of a removed point)
+        start, end = edited[k][0], edited[(k + 1) % n][0]
+        return start if start is not None and end == (start + 1) % count else None
+
     for a, b in itertools.combinations(range(n), 2):
         # Neighbouring edges share a point, so only the others can cross
         if b == a + 1 or (a == 0 and b == n - 1):
             continue
         if _segments_cross(flat[a], flat[(a + 1) % n], flat[b], flat[(b + 1) % n]):
+            ids = (edge_id(a), edge_id(b))
+            # A point contact the plate already had stays allowed, unless the edit turned it into a real crossing or an overlap
+            edge_a, edge_b = (flat[a], flat[(a + 1) % n]), (flat[b], flat[(b + 1) % n])
+            if None not in ids and frozenset(ids) in before and not _segments_properly_cross(*edge_a, *edge_b) and not _segments_overlap(*edge_a, *edge_b):
+                continue
             raise ValueError("The contour would cross itself")
     area = 0.5 * abs(float(sum(a[0] * b[1] - b[0] * a[1] for a, b in zip(flat, np.roll(flat, -1, axis=0)))))
     if area < min_edge * min_edge:

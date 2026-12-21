@@ -783,6 +783,22 @@ class TestEditedContour:
         with pytest.raises(ValueError, match="cross itself"):
             edited_contour(_SQUARE, [(1, (0.0, 1000.0, 0.0)), (2, (0.0, -1000.0, 0.0))], [], [])
 
+    def test_keeps_a_contact_the_plate_already_had(self):
+        # The vertex (2000, 0) lies on the edge (0, 0)-(4000, 0), an unrelated corner can still be moved
+        pinched = [(0.0, 0.0, 0.0), (4000.0, 0.0, 0.0), (4000.0, 1000.0, 0.0), (2000.0, 0.0, 0.0), (0.0, 1000.0, 0.0)]
+        edited = edited_contour(pinched, [(4, (0.0, 10.0, 0.0))], [], [])
+        assert edited[4] == (4, (0.0, 1010.0, 0.0))
+
+    def test_rejects_an_edit_that_turns_a_contact_into_a_crossing(self):
+        pinched = [(0.0, 0.0, 0.0), (4000.0, 0.0, 0.0), (4000.0, 1000.0, 0.0), (2000.0, 0.0, 0.0), (0.0, 1000.0, 0.0)]
+        with pytest.raises(ValueError, match="cross itself"):
+            edited_contour(pinched, [(3, (0.0, -300.0, 0.0))], [], [])
+
+    def test_rejects_an_edit_that_lays_an_edge_over_a_touching_one(self):
+        pinched = [(0.0, 0.0, 0.0), (4000.0, 0.0, 0.0), (4000.0, 1000.0, 0.0), (2000.0, 0.0, 0.0), (0.0, 1000.0, 0.0)]
+        with pytest.raises(ValueError, match="cross itself"):
+            edited_contour(pinched, [(4, (500.0, -1000.0, 0.0))], [], [])
+
     def test_rejects_an_inserted_point_that_makes_edges_cross(self):
         with pytest.raises(ValueError, match="cross itself"):
             edited_contour(_SQUARE, [], [], [(0, (1500.0, 500.0, 0.0))])

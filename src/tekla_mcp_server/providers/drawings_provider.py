@@ -1583,7 +1583,8 @@ def get_view_annotations(
     """
     Read the annotations (marks, dimensions, text) shown in a drawing view.
 
-    Each annotation reports its content but no geometry/coordinates.
+    Each annotation reports its content but no geometry/coordinates. A mark that shows no text is
+    listed with a null `content`.
     """
     handler = TeklaDrawingHandler()
     handler.require_active_drawing()
@@ -1615,10 +1616,8 @@ def get_view_annotations(
         if category == "marks" and collecting and model is None:
             model = TeklaModel()
         annotation = extract_annotation_content(obj, category, model if collecting else None)
-        # Marks with no readable content (e.g. empty Mark.Content) are
-        # excluded from the count - they carry no useful information
-        if category == "marks" and annotation.get("content") is None:
-            continue
+        # Marks with no readable content (e.g. empty Mark.Content) are kept with a null content,
+        # so what `delete_drawing_objects` matches is what is read here
         counts_by_category[category] = counts_by_category.get(category, 0) + 1
         if collecting:
             annotations.append(annotation)
