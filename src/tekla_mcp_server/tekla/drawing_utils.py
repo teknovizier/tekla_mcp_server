@@ -383,6 +383,9 @@ def render_content_elements(content: Any) -> str:
             parts.append(" ")
         elif element_type == "NewLineElement":
             parts.append("\n")
+        elif element_type == "ContainerElement":
+            # Reinforcement marks nest their elements in a container of their own
+            parts.append(render_content_elements(element))
         else:
             value = getattr(element, "Value", None)
             if value is not None:

@@ -25,6 +25,7 @@ from tekla_mcp_server.tekla.drawing_utils import (
     compute_section_alignment,
     detect_section_parents,
     find_section_mark_owners,
+    render_content_elements,
     detect_sheet_grid,
 )
 from tekla_mcp_server.tekla.loader import DotPrintPaperSize, DrawingColors
@@ -434,3 +435,22 @@ class TestRadiusAndAngleDimensions:
         assert _angle_dimension_value(dim) == 90.0
         dim = SimpleNamespace(Origin=_pt(0, 0), Point1=_pt(1, 0), Point2=_pt(1, -0.0001))
         assert _angle_dimension_value(dim) < 1
+
+
+class PropertyElement(SimpleNamespace):
+    """Stand-in for Tekla's PropertyElement. Name matches the real type."""
+
+
+class TextElement(SimpleNamespace):
+    """Stand-in for Tekla's TextElement. Name matches the real type."""
+
+
+class ContainerElement(list):
+    """Stand-in for Tekla's ContainerElement, which is itself iterable. Name matches the real type."""
+
+
+class TestRenderContentElements:
+    def test_nested_container_renders_like_a_flat_list(self):
+        # A reinforcement mark keeps its elements in a container of their own
+        content = [ContainerElement([PropertyElement(Value="A"), TextElement(Value="-"), PropertyElement(Value="REBAR-1")])]
+        assert render_content_elements(content) == "A-REBAR-1"
