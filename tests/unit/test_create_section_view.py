@@ -203,6 +203,20 @@ class TestCreateSectionView:
         (left, _, *_), _ = setup.parent.create_section.call_args
         assert left[0] == pytest.approx(-5160.0)
 
+    def test_end_points_are_read_again_in_the_global_plane(self):
+        setup = _Setup()
+        # As read in a local work plane, `Select()` inside the scope gives the global points
+        setup.part.StartPoint, setup.part.EndPoint = setup.part.EndPoint, setup.part.StartPoint
+
+        def select():
+            setup.part.StartPoint, setup.part.EndPoint = setup.part.EndPoint, setup.part.StartPoint
+            return True
+
+        setup.part.Select.side_effect = select
+        setup.run()
+        (left, _, *_), _ = setup.parent.create_section.call_args
+        assert left[0] == pytest.approx(120.0)
+
     def test_contour_plate_counts_from_the_low_edge_with_a_warning(self):
         setup = _Setup(part_kind=TeklaContourPlate)
         result = setup.run()

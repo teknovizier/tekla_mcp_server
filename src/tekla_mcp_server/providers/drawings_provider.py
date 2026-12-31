@@ -2709,6 +2709,8 @@ def create_section_view(
     # cheap when the part's axes follow the view's. A rotated part needs every vertex
     view_cs = parent.view.ViewCoordinateSystem
     with WorkPlaneScope(model) as work_plane_handler:
+        # The part was read in the user's work plane and its points do not follow a plane change, so read it again
+        part.Select()
         ends = (Point(part.StartPoint), Point(part.EndPoint)) if isinstance(wrapped, TeklaBeam) else None
         box = get_oriented_box(wrapped, work_plane_handler)
         if box is None:
