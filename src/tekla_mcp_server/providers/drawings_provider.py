@@ -72,6 +72,7 @@ from tekla_mcp_server.tekla.drawing_utils import (
     detect_sheet_grid,
     assign_sheet_number,
     draw_cloud_bbox,
+    is_check_cloud,
     color_for_issue_types,
     detect_section_parents,
     find_section_mark_owners,
@@ -117,6 +118,7 @@ from tekla_mcp_server.tekla.loader import (
     BoltGroup,
     CastUnitDrawing,
     Cloud,
+    RectangularCloud,
     CurvedSectionMark,
     DetailMark,
     DrawingColors,
@@ -2930,8 +2932,10 @@ def set_views_attributes(
 # detail) are left out on purpose, they belong to their view and are not annotations to clean up
 _VIEW_MARK_TYPES = (SectionMark, CurvedSectionMark, DetailMark)
 _DELETABLE_TYPES: dict[str, tuple[type, ...]] = {
-    "clouds": (Cloud,),
-    "graphics": tuple(t for t in CATEGORY_TYPES["graphics"] if t is not Cloud),
+    # Tekla has two unrelated cloud classes, a hand-drawn rectangular cloud is not a `Cloud`
+    "check_clouds": (Cloud, RectangularCloud),
+    "revision_clouds": (Cloud, RectangularCloud),
+    "graphics": tuple(t for t in CATEGORY_TYPES["graphics"] if t not in (Cloud, RectangularCloud)),
     "marks": tuple(t for t in CATEGORY_TYPES["marks"] if t not in _VIEW_MARK_TYPES and t is not LevelMark),
     "level_marks": (LevelMark,),
     "dimensions": CATEGORY_TYPES["dimensions"],
@@ -2943,9 +2947,9 @@ _DELETABLE_TYPES: dict[str, tuple[type, ...]] = {
 @mcp_handler(scope="tool")
 def delete_drawing_objects(
     object_types: Annotated[
-        list[Literal["clouds", "dimensions", "marks", "level_marks", "text", "graphics"]],
+        list[Literal["check_clouds", "revision_clouds", "dimensions", "marks", "level_marks", "text", "graphics"]],
         Field(
-            description="Object kinds to consider, empty for none. 'graphics' means lines and shapes without clouds. 'level_marks' are separate from 'marks' and have no criteria. Section and detail marks are never deleted"
+            description="Object kinds to consider, empty for none. 'check_clouds' are the clouds drawn by the drawing checks of this server, 'revision_clouds' are all other clouds, including hand-made ones and check clouds drawn before they were tagged. 'graphics' means lines and shapes without clouds. 'level_marks' are separate from 'marks' and have no criteria. Section and detail marks are never deleted"
         ),
     ],
     view_keys: Annotated[
@@ -3007,6 +3011,9 @@ def delete_drawing_objects(
                     continue
                 # A dimension set owns its dimensions, deleting the set removes them too
                 if isinstance(obj, StraightDimension) and obj.GetDimensionSet() is not None:
+                    continue
+                # Both cloud kinds are the same Tekla type, only the tag tells them apart
+                if category in ("check_clouds", "revision_clouds") and is_check_cloud(obj) != (category == "check_clouds"):
                     continue
                 scanned += 1
                 info: dict[str, Any] = {"type": type(obj).__name__, "category": category}

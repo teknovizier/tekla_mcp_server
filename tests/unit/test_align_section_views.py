@@ -26,7 +26,11 @@ def _moved_keys(parents: dict[str, str], order: list[str]) -> list[str]:
     for index, key in enumerate(order):
         view = MagicMock(view_key=key, view_type="SectionView" if key in parents else "FrontView", is_sheet=False)
         view.frame_box = BBox(0.0, index * 20.0, 10.0, index * 20.0 + 10.0)
-        view.shift.side_effect = lambda dx, dy, key=key: moved.append(key) or True
+        def shift(dx: float, dy: float, key: str = key) -> bool:
+            moved.append(key)
+            return True
+
+        view.shift.side_effect = shift
         views.append(view)
 
     mark = MagicMock()

@@ -12,9 +12,11 @@ from tekla_mcp_server.config import get_tolerance
 from tekla_mcp_server.geometry import EPSILON
 from tekla_mcp_server.init import logger
 from tekla_mcp_server.models import StringFilterOption, StringMatchType
+from tekla_mcp_server.uda import Uda
 from tekla_mcp_server.geometry import BBox
 from tekla_mcp_server.tekla.loader import (
     Cloud,
+    RectangularCloud,
     DrawingColors,
     DrawingView,
     Mark,
@@ -99,7 +101,7 @@ CATEGORY_TYPES: dict[str, tuple[type, ...]] = {
         CurvedDimensionSetRadial,
     ),
     "text": (DrawingText,),
-    "graphics": (Arc, Line, Polyline, Circle, DrawingPolygon, Rectangle, Cloud),
+    "graphics": (Arc, Line, Polyline, Circle, DrawingPolygon, Rectangle, Cloud, RectangularCloud),
 }
 
 
@@ -689,9 +691,30 @@ def color_for_issue_types(types: set[str]) -> DrawingColors:
     return DrawingColors.Magenta
 
 
+# UDA on the clouds the drawing checks draw, it tells them apart from revision clouds
+CHECK_CLOUD_UDA = "MCP_CHECK_CLOUD"
+
+
+def is_check_cloud(cloud: Any) -> bool:
+    """
+    Tell whether a drawing check drew this cloud.
+
+    Args:
+        cloud: Drawing cloud
+
+    Returns:
+        True if the cloud carries the check tag
+    """
+    is_ok, value = cloud.GetUserProperty(CHECK_CLOUD_UDA, str())
+    return is_ok and value != ""
+
+
 def draw_cloud_bbox(view: DrawingView, bbox: BBox, margin: tuple[float, float], color: Any = DrawingColors.Magenta) -> bool:
     """
     Draw a revision cloud around a bounding box in the given drawing view.
+
+    The cloud is tagged as a check cloud. One that cannot be tagged stays, and counts
+    as a revision cloud.
 
     Args:
         view: Tekla drawing view in which to insert.
@@ -719,10 +742,15 @@ def draw_cloud_bbox(view: DrawingView, bbox: BBox, margin: tuple[float, float], 
         if not cloud.Insert():
             logger.warning("draw_cloud_bbox: Cloud.Insert() returned False")
             return False
-        return True
     except Exception as e:
         logger.warning("draw_cloud_bbox: failed to insert cloud: %s", e)
         return False
+    try:
+        if not (Uda(cloud.GetUserProperty, cloud.SetUserProperty).write(CHECK_CLOUD_UDA, "1") and cloud.Modify()):
+            logger.warning("draw_cloud_bbox: the cloud could not be tagged as a check cloud")
+    except Exception as e:
+        logger.warning("draw_cloud_bbox: failed to tag the cloud: %s", e)
+    return True
 
 
 def detect_section_parents(views: list[TeklaDrawingView]) -> dict[str, tuple[str, SectionMark]]:

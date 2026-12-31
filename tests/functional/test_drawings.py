@@ -56,7 +56,7 @@ def _delete_all_clouds():
     Delete every cloud in the active drawing, so a scratch drawing stays clean.
     """
     view_keys = [v["view_key"] for v in get_drawing_views().structured_content["views"]]
-    delete_drawing_objects(view_keys=view_keys, object_types=["clouds"], confirm_all=True)
+    delete_drawing_objects(view_keys=view_keys, object_types=["check_clouds", "revision_clouds"], confirm_all=True)
 
 
 def _skip_if_drawings_selected():
@@ -844,13 +844,13 @@ class TestDeleteDrawingObjects:
 
     def test_no_open_drawing_raises(self):
         """Raises when no drawing is open."""
-        result = delete_drawing_objects(view_keys=["x"], object_types=["clouds"])
+        result = delete_drawing_objects(view_keys=["x"], object_types=["check_clouds"])
         assert result.structured_content["status"] == "error"
 
     def test_invalid_view_key_rejected(self, cu_mark):
         """A non-existent view_key is rejected."""
         open_drawing(mark=cu_mark)
-        result = delete_drawing_objects(view_keys=["MCP_NONEXISTENT_VIEW"], object_types=["clouds"])
+        result = delete_drawing_objects(view_keys=["MCP_NONEXISTENT_VIEW"], object_types=["check_clouds"])
         assert result.structured_content["status"] == "error"
         close_drawing(save=False)
 
@@ -908,7 +908,7 @@ class TestDeleteDrawingObjects:
         """Empty `view_keys` or `object_types` act on nothing and warn, unlike omitting `view_keys`."""
         open_drawing(mark=cu_mark)
         key = self._model_view_key()
-        sc = delete_drawing_objects(view_keys=[], object_types=["clouds"]).structured_content
+        sc = delete_drawing_objects(view_keys=[], object_types=["check_clouds"]).structured_content
         assert sc["status"] == "warning"
         assert sc["message"] == "No views given, nothing deleted"
         assert sc["deleted_count"] == 0
