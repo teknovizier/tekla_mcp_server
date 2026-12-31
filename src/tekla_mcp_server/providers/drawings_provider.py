@@ -706,17 +706,37 @@ def update_drawings(
 @mcp_handler(scope="tool")
 def delete_drawings(
     marks: Annotated[list[str], Field(description="Marks of the drawings to delete, at least one. The Document Manager selection is never used", min_length=1)],
+    drawing_type: Annotated[
+        DrawingType | None,
+        Field(description="Delete only drawings of this type: G=GA, A=Assembly, W=SinglePart, C=CastUnit, M=Multidrawing. Needed when a mark is shared by drawings of several types"),
+    ] = None,
 ) -> ToolResult:
     """
     Delete whole drawings by their marks.
 
     There is no preview and no undo. The model objects the drawings were made for are not touched.
-    Nothing is deleted if any mark has no drawing, belongs to the active drawing or is issued.
+    Nothing is deleted if any mark has no drawing, matches more than one drawing, belongs to the active drawing or is issued.
     """
     if not marks:
         raise ValueError("No drawing marks given. Pass the marks of the drawings to delete")
     handler = TeklaDrawingHandler()
     target_drawings = handler.get_drawings_by_marks(marks)
+
+    if drawing_type is not None:
+        drawing_type = DrawingType(drawing_type)  # raises ValueError for invalid values
+        target_drawings = [d for d in target_drawings if d.drawing_type == drawing_type]
+        missing = sorted(set(marks) - {d.mark for d in target_drawings})
+        if missing:
+            raise ValueError(f"No drawing of type '{drawing_type}' with mark(s) {missing}, nothing was deleted.")
+
+    # Marks repeat across drawing types, and there is no undo for deleting the wrong one
+    types_by_mark: dict[str, list[str]] = {}
+    for drawing in target_drawings:
+        types_by_mark.setdefault(drawing.mark, []).append(drawing.drawing_type)
+    shared = {mark: types for mark, types in types_by_mark.items() if len(types) > 1}
+    if shared:
+        hint = "Pass `drawing_type` to pick one. Drawings of the same type have to be deleted in Tekla." if drawing_type is None else "Delete these in Tekla."
+        raise ValueError(f"Mark(s) match more than one drawing (mark: types) {shared}, nothing was deleted. {hint}")
 
     # An issued drawing carries its issue history, so it has to be unissued on purpose first
     issued = [d.mark for d in target_drawings if d.is_issued]
@@ -725,7 +745,7 @@ def delete_drawings(
 
     # A drawing that is open cannot be deleted, so ask for it to be closed instead of closing it silently
     active = handler.get_active_drawing()
-    if active is not None and active.mark in {d.mark for d in target_drawings}:
+    if active is not None and (active.mark, active.drawing_type) in {(d.mark, d.drawing_type) for d in target_drawings}:
         raise RuntimeError(f"Drawing '{active.mark}' is open. Close it with `close_drawing` before deleting it.")
 
     deleted: list[str] = []

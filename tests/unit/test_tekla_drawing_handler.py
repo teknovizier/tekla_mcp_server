@@ -16,7 +16,7 @@ import pytest
 if os.getenv("CI") == "true":
     pytest.skip("Skipping all tests (Tekla not available in CI)", allow_module_level=True)
 
-from tekla_mcp_server.providers.drawings_provider import get_drawings_properties
+from tekla_mcp_server.providers.drawings_provider import delete_drawings, get_drawings_properties
 from tekla_mcp_server.tekla.wrappers.drawing_handler import TeklaDrawingHandler
 
 MODULE = "tekla_mcp_server.tekla.wrappers.drawing_handler"
@@ -147,3 +147,47 @@ class TestGetDrawingsPropertiesMissingMarks:
         provider_handler.find_drawings_by_marks.assert_not_called()
         assert result["status"] == "success"
         assert result["missing_marks"] == []
+
+
+class TestDeleteDrawingsSharedMark:
+    """delete_drawings must not delete several drawings behind one mark."""
+
+    @staticmethod
+    def _drawing(mark, drawing_type):
+        drawing = MagicMock(mark=mark, drawing_type=drawing_type, is_issued=False)
+        drawing.delete.return_value = True
+        return drawing
+
+    @staticmethod
+    def _delete(drawings, active=None, **kwargs):
+        with patch("tekla_mcp_server.providers.drawings_provider.TeklaDrawingHandler") as handler_class:
+            handler_class.return_value.get_drawings_by_marks.return_value = drawings
+            handler_class.return_value.get_active_drawing.return_value = active
+            return delete_drawings(**kwargs).structured_content
+
+    def test_shared_mark_deletes_nothing(self):
+        ga, assembly, other = self._drawing("[8]", "G"), self._drawing("[8]", "A"), self._drawing("[9]", "G")
+        result = self._delete([ga, assembly, other], marks=["[8]", "[9]"])
+        assert result["status"] == "error"
+        assert "drawing_type" in result["message"]
+        for drawing in (ga, assembly, other):
+            drawing.delete.assert_not_called()
+
+    def test_drawing_type_picks_one(self):
+        ga, assembly = self._drawing("[8]", "G"), self._drawing("[8]", "A")
+        # The open assembly drawing shares the mark, but it is not the one being deleted
+        result = self._delete([ga, assembly], active=assembly, marks=["[8]"], drawing_type="G")
+        assert result["status"] == "success"
+        ga.delete.assert_called_once()
+        assembly.delete.assert_not_called()
+
+    def test_mark_without_the_type_deletes_nothing(self):
+        ga, assembly = self._drawing("[8]", "G"), self._drawing("[9]", "A")
+        result = self._delete([ga, assembly], marks=["[8]", "[9]"], drawing_type="G")
+        assert result["status"] == "error"
+        ga.delete.assert_not_called()
+
+    def test_same_type_sharing_a_mark_is_refused(self):
+        first, second = self._drawing("[8]", "G"), self._drawing("[8]", "G")
+        assert self._delete([first, second], marks=["[8]"], drawing_type="G")["status"] == "error"
+        first.delete.assert_not_called()
