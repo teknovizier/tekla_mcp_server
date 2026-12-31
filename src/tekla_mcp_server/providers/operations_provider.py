@@ -17,12 +17,13 @@ import numpy as np
 from fastmcp.server.providers import LocalProvider
 from fastmcp.tools import ToolResult
 
-from tekla_mcp_server.config import get_tolerance, get_advanced_option_directories, get_report_preview_max_chars, get_report_preview_timeout
+from tekla_mcp_server.config import get_mcp_data_dir, get_tolerance, get_advanced_option_directories, get_report_preview_max_chars, get_report_preview_timeout
 from tekla_mcp_server.init import logger
 from tekla_mcp_server.models import AttachmentPair
 from tekla_mcp_server.geometry import EPSILON, FloatArray, OrientedBox, aabb, aabb_gap, axis_overlap, box_gap, box_sample_points, orientation, relation, search_extents, sides
 from tekla_mcp_server.utils import flag_empty_scope, mcp_handler, build_report_filename, normalize_guid, resolve_model_relative_dir
 from tekla_mcp_server.tekla.clash_check import TeklaClashCheckHandler
+from tekla_mcp_server.tekla.wrappers.drawing_handler import TeklaDrawingHandler
 from tekla_mcp_server.tekla.wrappers.model import TeklaModel
 from tekla_mcp_server.tekla.wrappers.model_object import (
     BoundingBox,
@@ -671,17 +672,30 @@ def number_modified_objects() -> ToolResult:
 
     Runs Tekla's 'Number modified objects' and assigns the numbers it previews,
     so parts and assemblies marked '(?)' get their numbers. Run it after changing
-    the model and before creating drawings or reports. Tested only on Tekla 2026.
+    the model and before creating drawings or reports. No drawing may be open.
+    Tested only on Tekla 2026.
     """
     # The macro drives the Numbering Preview window, so it depends on the Tekla version (tested only on Tekla 2026)
     NUMBER_MODIFIED_MACRO = "TeklaMCPNumberModifiedObjects.cs"
+    # The Numbering Preview window does not open over a drawing, the macro would only time out after a minute
+    if TeklaDrawingHandler().get_active_drawing() is not None:
+        raise RuntimeError("A drawing is open. Close it with `close_drawing` before numbering.")
     ensure_macro_installed(NUMBER_MODIFIED_MACRO, category="modeling")
 
-    macro_result = run_macro(macro_name=NUMBER_MODIFIED_MACRO)
-    if macro_result.structured_content.get("status") != "success":
-        raise RuntimeError("Numbering macro failed to start")
-    # RunMacro only starts the macro, report success once the numbering has finished
-    wait_for_macro(NUMBER_MODIFIED_MACRO)
+    result_file = get_mcp_data_dir(TeklaModel().model_path) / "number_modified.result"
+    result_file.unlink(missing_ok=True)
+    try:
+        macro_result = run_macro(macro_name=NUMBER_MODIFIED_MACRO)
+        if macro_result.structured_content.get("status") != "success":
+            raise RuntimeError("Numbering macro failed to start")
+        # RunMacro only starts the macro, report success once the numbering has finished
+        wait_for_macro(NUMBER_MODIFIED_MACRO)
+        # A macro that ran is no proof of numbering, so ask the model. The result file only tells why
+        if not Operation.IsNumberingUpToDateAll():
+            reason = result_file.read_text(encoding="utf-8-sig").strip() if result_file.exists() else "no result file"
+            raise RuntimeError(f"Numbering is still not up to date after the macro ({reason}). Check the numbering in Tekla")
+    finally:
+        result_file.unlink(missing_ok=True)
 
     return ToolResult(structured_content={"status": "success"})
 

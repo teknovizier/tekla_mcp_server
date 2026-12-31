@@ -271,26 +271,54 @@ class TestOrphanRebarGeometryUnreadable:
 
 
 class TestNumberModifiedObjects:
-    """The tool installs the bundled macro, runs it and returns only once Tekla finished it."""
+    """The tool runs the bundled macro and succeeds only when the model numbering is up to date afterwards."""
 
-    def _number(self, macro_status: str) -> tuple[dict, MagicMock]:
+    def _number(self, tmp_path, macro_status: str = "success", up_to_date: bool = True, drawing_open: bool = False, written: str | None = "OK") -> tuple[dict, MagicMock]:
         calls = MagicMock()
-        calls.run.return_value = ToolResult(structured_content={"status": macro_status})
+        result_file = tmp_path / "number_modified.result"
+        # A result left over from an earlier run must not be taken for this one
+        result_file.write_text("ERROR: stale", encoding="utf-8")
+
+        def run(macro_name):
+            if written is not None:
+                result_file.write_text(written, encoding="utf-8")
+            return ToolResult(structured_content={"status": macro_status})
+
+        calls.run.side_effect = run
         with (
             patch.object(operations_module, "ensure_macro_installed", calls.install),
             patch.object(operations_module, "run_macro", calls.run),
             patch.object(operations_module, "wait_for_macro", calls.wait),
+            patch.object(operations_module, "TeklaModel"),
+            patch.object(operations_module, "get_mcp_data_dir", return_value=tmp_path),
+            patch.object(operations_module, "TeklaDrawingHandler") as handler,
+            patch.object(operations_module, "Operation") as operation,
         ):
+            handler.return_value.get_active_drawing.return_value = MagicMock() if drawing_open else None
+            operation.IsNumberingUpToDateAll.return_value = up_to_date
             result = operations_module.number_modified_objects().structured_content
+        assert drawing_open or not result_file.exists()
         return result, calls
 
-    def test_installs_runs_and_waits_in_order(self):
-        result, calls = self._number("success")
+    def test_installs_runs_and_waits_in_order(self, tmp_path):
+        result, calls = self._number(tmp_path)
         assert result["status"] == "success"
         assert [call[0] for call in calls.mock_calls] == ["install", "run", "wait"]
         assert calls.install.call_args.kwargs["category"] == "modeling"
 
-    def test_failed_macro_reports_error_without_waiting(self):
-        result, calls = self._number("error")
+    def test_failed_macro_reports_error_without_waiting(self, tmp_path):
+        result, calls = self._number(tmp_path, macro_status="error", written=None)
         assert result["status"] == "error"
         calls.wait.assert_not_called()
+
+    @pytest.mark.parametrize(("written", "reason"), [("ERROR: timed out", "timed out"), (None, "no result file"), ("OK", "(OK)")])
+    def test_stale_numbering_is_an_error(self, tmp_path, written, reason):
+        result, _ = self._number(tmp_path, up_to_date=False, written=written)
+        assert result["status"] == "error"
+        assert reason in result["message"]
+
+    def test_open_drawing_is_refused(self, tmp_path):
+        result, calls = self._number(tmp_path, drawing_open=True)
+        assert result["status"] == "error"
+        assert "close_drawing" in result["message"]
+        calls.run.assert_not_called()
