@@ -135,6 +135,12 @@ class TestViewRestriction:
         assert self._view((-10, -20, -5), (30, 40, 5)).shows(points) is expected
 
 
+def _require_settings(name: str, extension: str, label: str) -> None:
+    """Stand in for `require_attribute_file` with one saved settings file besides 'standard'."""
+    if name not in ("standard", "MCP_TEST_SECTION"):
+        raise ValueError(f"{label} '{name}' not found")
+
+
 class _Setup:
     """Mocks of the Tekla drawing and model around one call of `create_section_view`."""
 
@@ -173,7 +179,7 @@ class _Setup:
             for name, value in {
                 "TeklaDrawingHandler": MagicMock(return_value=self.handler),
                 "TeklaModel": MagicMock(return_value=self.model),
-                "get_available_attribute_files": MagicMock(return_value=["4_UPB_CU_SEC_SYM"]),
+                "require_attribute_file": MagicMock(side_effect=_require_settings),
                 "wrap_model_object": MagicMock(return_value=self.wrapped),
                 "WorkPlaneScope": MagicMock(return_value=nullcontext(MagicMock())),
                 "get_oriented_box": MagicMock(return_value=box),

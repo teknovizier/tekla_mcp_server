@@ -60,6 +60,7 @@ from tekla_mcp_server.tekla.utils import (
     get_available_attribute_files,
     get_oriented_box,
     get_solid_vertices,
+    refresh_attribute_files,
     require_attribute_file,
     require_selection_filter,
     wait_for_macro,
@@ -1079,6 +1080,8 @@ def print_drawings(
         # `get_available_attribute_files` strips only the trailing `.xml`, so its
         # results still carry the `.PdfPrintOptions` suffix - strip that too
         setting_stem = customer_setting.removesuffix(PDF_PRINT_OPTIONS_EXTENSION)
+        # The list is cached, so a setting saved since it was read needs a fresh scan
+        refresh_attribute_files()
         available = sorted({name.removesuffix(".PdfPrintOptions") for name in get_available_attribute_files(PDF_PRINT_OPTIONS_EXTENSION)})
         if setting_stem not in available:
             raise ValueError(f"Print settings '{customer_setting}' not found. Available settings: {available}")
@@ -1309,6 +1312,8 @@ def export_drawings(
 
         # Strip .dwgsetting if the user included it, then verify it exists
         setting_stem = setting_name.removesuffix(DWGSETTING_EXTENSION)
+        # The list is cached, so a setting saved since it was read needs a fresh scan
+        refresh_attribute_files()
         available = get_available_attribute_files(DWGSETTING_EXTENSION)
         if setting_stem not in available:
             raise ValueError(f"Export settings '{setting_name}' not found. Available settings: {available}")
@@ -2693,9 +2698,7 @@ def create_section_view(
 
     # Tekla loads blank defaults for an unknown settings name, so check the names first
     for name, extension in ((view_settings, ".vi"), (mark_settings, ".cs")):
-        available = sorted(set(get_available_attribute_files(extension) + ["standard"]))
-        if name not in available:
-            raise ValueError(f"Settings '{name}' ({extension}) not found. Available: {available}")
+        require_attribute_file(name, extension, f"Settings file ({extension})")
 
     handler = TeklaDrawingHandler()
     drawing = handler.require_active_drawing()
