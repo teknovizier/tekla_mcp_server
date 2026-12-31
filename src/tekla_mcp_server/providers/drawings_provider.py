@@ -2548,8 +2548,16 @@ def align_section_views(
         else:
             resolved[v.view_key] = candidates[0]
 
-    # A section cut from another section moves after it, so it lines up with where the parent ends up
-    for key in sorted(resolved, key=lambda k: resolved[k][0] in resolved):
+    def chain_length(key: str) -> int:
+        """Count the sections from `key` up to the first view that does not move."""
+        seen: set[str] = set()
+        while key in resolved and key not in seen:
+            seen.add(key)
+            key = resolved[key][0]
+        return len(seen)
+
+    # A section cut from another section moves after it, at any depth, so it lines up with where the parent ends up
+    for key in sorted(resolved, key=chain_length):
         v = by_key[key]
         parent_key, mark = resolved[key]
         alignment = compute_section_alignment(v, by_key[parent_key], mark)
